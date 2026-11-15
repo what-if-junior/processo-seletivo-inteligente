@@ -61,5 +61,6 @@ jobs:
         tags: ghcr.io/${{ github.repository }}-candidate-app:latest
         build-args: |
           NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}
+          NEXT_PUBLIC_VAPID_PUBLIC_KEY=${{ vars.NEXT_PUBLIC_VAPID_PUBLIC_KEY }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
