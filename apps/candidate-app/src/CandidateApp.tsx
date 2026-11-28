@@ -126,7 +126,7 @@ type Screen =
   | "contestacao" | "minhas-contestacoes" | "preferencias-avisos"
   | "hub" | "lgpd"
 type NavTab = "home" | "inscricoes" | "notificacoes" | "perfil"
-type WizardStep = 1 | 2 | 3 | 4
+type WizardStepKey = "dados" | "cotas" | "foto" | "socio" | "revisao"
 
 // ─── Mock Data ────────────────────────────────────────────────────────────────
 const EDITAIS: EditalCardData[] = [
@@ -1123,6 +1123,241 @@ function EditalScreen({
 }
 
 // ─── WIZARD SCREEN ────────────────────────────────────────────────────────────
+function WizardPpiPhoto({
+  blob,
+  onCapture,
+}: {
+  blob: Blob | null
+  onCapture: (blob: Blob | null) => void
+}) {
+  const [consented, setConsented] = useState(false)
+  const [captured, setCaptured] = useState(false)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [cameraError, setCameraError] = useState<string | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  // getUserMedia só existe em contexto seguro (HTTPS ou localhost). Em HTTP
+  // puro (protótipo), caímos no input nativo com `capture`, que abre a câmera
+  // do dispositivo sem exigir contexto seguro.
+  const canUseGetUserMedia =
+    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
+
+  useEffect(() => {
+    if (!consented || captured || !canUseGetUserMedia) return
+    let cancelled = false
+    ;(async () => {
+      setCameraError(null)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user" },
+          audio: false,
+        })
+        if (cancelled) {
+          stream.getTracks().forEach(t => t.stop())
+          return
+        }
+        streamRef.current = stream
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream
+          await videoRef.current.play().catch(() => undefined)
+        }
+      } catch {
+        if (!cancelled) setCameraError("Não foi possível aceder à câmera. Verifique permissões.")
+      }
+    })()
+    return () => {
+      cancelled = true
+      streamRef.current?.getTracks().forEach(t => t.stop())
+      streamRef.current = null
+    }
+  }, [consented, captured, canUseGetUserMedia])
+
+  function handleNativeFile(file: File | undefined) {
+    if (!file) return
+    setCameraError(null)
+    onCapture(file)
+    setPreviewUrl(URL.createObjectURL(file))
+    setCaptured(true)
+  }
+
+  function stopStream() {
+    streamRef.current?.getTracks().forEach(t => t.stop())
+    streamRef.current = null
+  }
+
+  function takePhoto() {
+    const video = videoRef.current
+    if (!video) {
+      setCaptured(true)
+      return
+    }
+    const canvas = document.createElement("canvas")
+    canvas.width = video.videoWidth || 640
+    canvas.height = video.videoHeight || 480
+    const ctx = canvas.getContext("2d")
+    if (!ctx) {
+      setCameraError("Falha ao capturar frame.")
+      return
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(
+      b => {
+        if (!b) {
+          setCameraError("Falha ao gerar imagem.")
+          return
+        }
+        onCapture(b)
+        setPreviewUrl(URL.createObjectURL(b))
+        setCaptured(true)
+        stopStream()
+      },
+      "image/jpeg",
+      0.92,
+    )
+  }
+
+  if (!consented) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div className="bg-white rounded-2xl border border-[#D1E8D7] overflow-hidden">
+          <div className="bg-[#2A7B3E] px-4 py-3 flex items-center gap-2">
+            <Shield className="w-5 h-5 text-white" />
+            <p className="text-white font-bold text-sm">Aviso de Privacidade — LGPD</p>
+          </div>
+          <div className="p-4 flex flex-col gap-3">
+            {[
+              { title: "Por que coletamos sua foto?", text: "Para verificar a autodeclaração de raça/cor como parte do processo de cotas étnico-raciais do IFB, conforme exigido pelo edital." },
+              { title: "Como seus dados são usados?", text: "A imagem é usada apenas para análise de heteroidentificação por comissão designada. Não é compartilhada com terceiros." },
+              { title: "Seus direitos (LGPD)", text: `Você pode solicitar exclusão dos dados a qualquer momento pelo e-mail ${LGPD_EXCLUSAO_EMAIL}, conforme a Lei 13.709/2018.` },
+            ].map(({ title, text }) => (
+              <div key={title}>
+                <p className="text-sm font-bold text-[#0D1E12]">{title}</p>
+                <p className="text-xs text-[#4E6859] mt-1 leading-relaxed">{text}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex gap-2.5">
+          <Info className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
+          <p className="text-blue-800 text-xs leading-relaxed">
+            <span className="font-bold">Dicas para uma boa foto:</span> boa iluminação frontal, rosto centralizado, sem óculos de sol ou chapéu, fundo neutro.
+          </p>
+        </div>
+
+        <Btn v="primary" cls="w-full h-14" onClick={() => setConsented(true)}>
+          <Shield className="w-5 h-5" /> Entendi e Concordo
+        </Btn>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      {captured ? (
+        <div className="flex flex-col items-center gap-4">
+          <div className="w-48 h-48 rounded-full bg-[#E7F4EA] border-4 border-[#2A7B3E] flex items-center justify-center overflow-hidden">
+            {previewUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={previewUrl} alt="Pré-visualização da captura PPI" className="w-full h-full object-cover" />
+            ) : (
+              <User className="w-24 h-24 text-[#2A7B3E] opacity-40" />
+            )}
+          </div>
+          <div className="text-center">
+            <CheckCircle className="w-8 h-8 text-emerald-600 mx-auto mb-2" />
+            <p className="text-[#0D1E12] font-bold">Foto capturada com sucesso!</p>
+            <p className="text-[#4E6859] text-sm mt-1">Verifique se o rosto está visível e nítido</p>
+          </div>
+          <div className="flex gap-3 w-full">
+            <Btn v="outline" cls="flex-1 h-12" onClick={() => { setCaptured(false); onCapture(null); if (previewUrl) URL.revokeObjectURL(previewUrl); setPreviewUrl(null) }}>
+              <RefreshCw className="w-4 h-4" /> Repetir
+            </Btn>
+          </div>
+          <p className="text-xs text-[#4E6859] text-center leading-relaxed">
+            A foto será enviada junto com a inscrição. Você pode continuar sem tirar a foto agora.
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4">
+          {canUseGetUserMedia ? (
+            <>
+              <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
+                </div>
+                <div className="absolute bottom-4 left-0 right-0 flex justify-center">
+                  <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
+                    <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+                  </div>
+                </div>
+              </div>
+              {cameraError && (
+                <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+              )}
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { icon: "💡", tip: "Boa iluminação frontal" },
+                  { icon: "😐", tip: "Expressão neutra" },
+                  { icon: "🎯", tip: "Rosto centralizado" },
+                ].map(({ icon, tip }) => (
+                  <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
+                    <p className="text-xl mb-1">{icon}</p>
+                    <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-center pt-2">
+                <button onClick={takePhoto}
+                  className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
+                  <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
+                    <Camera className="w-7 h-7 text-white" />
+                  </div>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bg-white rounded-2xl border border-[#D1E8D7] p-4 flex flex-col items-center gap-3">
+                <Camera className="w-10 h-10 text-[#2A7B3E]" />
+                <p className="text-sm text-[#0D1E12] font-semibold text-center">
+                  Tire uma foto com a câmera do seu dispositivo
+                </p>
+                <p className="text-xs text-[#4E6859] text-center leading-relaxed">
+                  Toque no botão abaixo para abrir a câmera. Boa iluminação frontal, rosto centralizado, sem óculos de sol ou chapéu.
+                </p>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="user"
+                  className="hidden"
+                  aria-label="Tirar foto PPI"
+                  onChange={(e) => handleNativeFile(e.target.files?.[0])}
+                />
+                <Btn v="primary" cls="w-full h-12" onClick={() => fileInputRef.current?.click()}>
+                  <Camera className="w-5 h-5" /> Abrir câmera
+                </Btn>
+              </div>
+              {cameraError && (
+                <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function WizardScreen({
   goto, onBack, edital, onCandidaturaCreated,
 }: {
@@ -1131,9 +1366,10 @@ function WizardScreen({
   edital: EditalCardData | null
   onCandidaturaCreated: (id: number) => void
 }) {
-  const [step, setStep] = useState<WizardStep>(1)
+  const [step, setStep] = useState<WizardStepKey>("dados")
   const [escola, setEscola] = useState("")
   const [cota, setCota] = useState("")
+  const [ppiPhotoBlob, setPpiPhotoBlob] = useState<Blob | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -1153,7 +1389,25 @@ function WizardScreen({
   const [respDocNome, setRespDocNome] = useState("")
   const [respDocBase64, setRespDocBase64] = useState("")
 
-  const STEPS = ["Dados Pessoais", "Cotas", "Socioeconômico", "Revisão"]
+  // Ordem efetiva dos passos; "Foto PPI" é inserido após Cotas quando PPI.
+  const stepOrder: WizardStepKey[] = useMemo(() => {
+    const base: WizardStepKey[] = ["dados", "cotas", "socio", "revisao"]
+    if (cota === "ppi") {
+      base.splice(2, 0, "foto")
+    }
+    return base
+  }, [cota])
+  const stepIndex = stepOrder.indexOf(step)
+  const totalSteps = stepOrder.length
+  const stepLabel = (() => {
+    switch (step) {
+      case "dados": return "Dados Pessoais"
+      case "cotas": return "Cotas"
+      case "foto": return "Foto PPI"
+      case "socio": return "Socioeconômico"
+      case "revisao": return "Revisão"
+    }
+  })()
   const cursoLabel = edital
     ? `${edital.titulo} — ${edital.campus}`
     : "Técnico em Informática — Campus Brasília"
@@ -1217,11 +1471,11 @@ function WizardScreen({
 
   function tryAdvanceFromStep() {
     setStepError(null)
-    if (step === 2 && !wizardCotasStepReady(escola, cota)) {
+    if (step === "cotas" && !wizardCotasStepReady(escola, cota)) {
       setStepError("Selecione a escola de origem e a modalidade de cota para continuar.")
       return
     }
-    if (step === 3 && isBaixaRendaCota(cota)) {
+    if (step === "socio" && isBaixaRendaCota(cota)) {
       const issues = socioWizardIssues({
         cota,
         regraB,
@@ -1233,7 +1487,8 @@ function WizardScreen({
         return
       }
     }
-    setStep((step + 1) as WizardStep)
+    const next = stepOrder[stepIndex + 1]
+    if (next) setStep(next)
   }
 
   async function confirmInscricao() {
@@ -1321,6 +1576,21 @@ function WizardScreen({
           }),
         })
         onCandidaturaCreated(created.id)
+
+        // REQ PPI: envia a foto capturada no wizard logo após criar a candidatura.
+        if (cota === "ppi" && ppiPhotoBlob) {
+          try {
+            await postDocumentoUpload({
+              candidaturaId: created.id,
+              tipoDocumento: "Foto para Autodeclaração Étnico-Racial",
+              file: ppiPhotoBlob,
+              fileName: "ppi-autodeclaracao.jpg",
+            })
+          } catch {
+            // Fail-open: a inscrição segue; a foto pode ser reenviada depois.
+          }
+        }
+
         setSubmitting(false)
         goto("docs")
         return
@@ -1338,8 +1608,8 @@ function WizardScreen({
   const inputCls =
     "h-12 px-4 rounded-xl border-2 border-[#D1E8D7] bg-white text-[#0D1E12] placeholder:text-[#A8C4B0] focus:outline-none focus:border-[#2A7B3E] focus:ring-4 focus:ring-[#2A7B3E]/10 text-base w-full"
 
-  const stepContent: Record<WizardStep, ReactNode> = {
-    1: (
+  const stepContent: Record<WizardStepKey, ReactNode> = {
+    dados: (
       <div className="flex flex-col gap-4">
         <button
           type="button"
@@ -1423,7 +1693,7 @@ function WizardScreen({
         )}
       </div>
     ),
-    2: (
+    cotas: (
       <div className="flex flex-col gap-5">
         <RadioOpt label="Escola Pública" sub="Cursou todo o Ensino Fundamental em escola pública" checked={escola === "pub"} onClick={() => setEscola("pub")} />
         <RadioOpt label="Escola Privada" sub="Cursou o Ensino Fundamental em escola particular" checked={escola === "priv"} onClick={() => setEscola("priv")} />
@@ -1445,15 +1715,21 @@ function WizardScreen({
         {cota === "ppi" && (
           <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex gap-2.5">
             <Shield className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
-            <p className="text-blue-800 text-xs leading-relaxed">Você precisará tirar uma foto para o processo de heteroidentificação. Isso será solicitado na etapa de documentos.</p>
+            <p className="text-blue-800 text-xs leading-relaxed">Você precisará tirar uma foto para o processo de heteroidentificação no próximo passo.</p>
           </div>
         )}
-        {stepError && step === 2 && (
+        {stepError && step === "cotas" && (
           <p className="text-xs text-red-700 leading-relaxed" role="alert">{stepError}</p>
         )}
       </div>
     ),
-    3: (
+    foto: (
+      <WizardPpiPhoto
+        blob={ppiPhotoBlob}
+        onCapture={setPpiPhotoBlob}
+      />
+    ),
+    socio: (
       <div className="flex flex-col gap-4">
         {!isBaixaRendaCota(cota) ? (
           <div className="bg-[#E7F4EA] border border-[#D1E8D7] rounded-xl p-4 flex gap-2.5">
@@ -1527,7 +1803,7 @@ function WizardScreen({
         )}
       </div>
     ),
-    4: (
+    revisao: (
       <div className="flex flex-col gap-4">
         <div className="bg-[#E7F4EA] rounded-2xl p-4 border border-[#D1E8D7]">
           <p className="text-[#2A7B3E] text-xs font-bold uppercase tracking-wider mb-3">Resumo da Inscrição</p>
@@ -1586,30 +1862,38 @@ function WizardScreen({
   return (
     <div>
       <BackHeader
-        title={STEPS[step - 1] ?? "Inscrição"}
-        onBack={step === 1 ? onBack : () => setStep((step - 1) as WizardStep)}
+        title={stepLabel}
+        onBack={stepIndex === 0 ? onBack : () => setStep(stepOrder[stepIndex - 1]!)}
         right={
-          <span className="font-mono text-white/70 text-sm">{step}/4</span>
+          <span className="font-mono text-white/70 text-sm">{stepIndex + 1}/{totalSteps}</span>
         }
       />
 
       {/* Progress bar */}
       <div className="h-1 bg-white/20 bg-[#D1E8D7]">
-        <div className="h-full bg-[#2A7B3E] transition-all duration-500" style={{ width: `${(step / 4) * 100}%` }} />
+        <div className="h-full bg-[#2A7B3E] transition-all duration-500" style={{ width: `${((stepIndex + 1) / totalSteps) * 100}%` }} />
       </div>
 
       {/* Step indicators */}
       <div className="px-4 pt-4 pb-2 flex items-center gap-1">
-        {STEPS.map((s, i) => {
-          const n = i + 1
-          const done = n < step
-          const active = n === step
+        {stepOrder.map((key, i) => {
+          const done = i < stepIndex
+          const active = i === stepIndex
+          const label = (() => {
+            switch (key) {
+              case "dados": return "Dados Pessoais"
+              case "cotas": return "Cotas"
+              case "foto": return "Foto PPI"
+              case "socio": return "Socioeconômico"
+              case "revisao": return "Revisão"
+            }
+          })()
           return (
-            <div key={s} className="flex items-center flex-1 last:flex-none">
+            <div key={key} className="flex items-center flex-1 last:flex-none">
               <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0 transition-all ${done ? "bg-[#2A7B3E] text-white" : active ? "bg-[#2A7B3E] text-white ring-4 ring-[#2A7B3E]/20" : "bg-[#E4EBE6] text-[#A8C4B0]"}`}>
-                {done ? <Check className="w-3.5 h-3.5" /> : n}
+                {done ? <Check className="w-3.5 h-3.5" /> : i + 1}
               </div>
-              {i < 3 && <div className={`flex-1 h-0.5 mx-1 ${done ? "bg-[#2A7B3E]" : "bg-[#D1E8D7]"}`} />}
+              {i < stepOrder.length - 1 && <div className={`flex-1 h-0.5 mx-1 ${done ? "bg-[#2A7B3E]" : "bg-[#D1E8D7]"}`} />}
             </div>
           )
         })}
@@ -1621,12 +1905,12 @@ function WizardScreen({
 
         {/* Navigation */}
         <div className="flex gap-3 mt-6">
-          {step > 1 && (
-            <Btn v="outline" cls="flex-1 h-12" onClick={() => setStep((step - 1) as WizardStep)}>
+          {stepIndex > 0 && (
+            <Btn v="outline" cls="flex-1 h-12" onClick={() => setStep(stepOrder[stepIndex - 1]!)}>
               Voltar
             </Btn>
           )}
-          {step < 4 ? (
+          {stepIndex < totalSteps - 1 ? (
             <Btn v="primary" cls="flex-1 h-12" onClick={() => tryAdvanceFromStep()}>
               Continuar <ChevronRight className="w-4 h-4" />
             </Btn>
@@ -2134,17 +2418,17 @@ function CameraScreen({
   const [cameraError, setCameraError] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const canUseGetUserMedia =
+    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
 
   useEffect(() => {
-    if (!consented || captured) return
+    if (!consented || captured || !canUseGetUserMedia) return
     let cancelled = false
     ;(async () => {
       setCameraError(null)
       try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          setCameraError("Câmera indisponível neste dispositivo/navegador.")
-          return
-        }
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user" },
           audio: false,
@@ -2167,7 +2451,15 @@ function CameraScreen({
       streamRef.current?.getTracks().forEach(t => t.stop())
       streamRef.current = null
     }
-  }, [consented, captured])
+  }, [consented, captured, canUseGetUserMedia])
+
+  function handleNativeFile(file: File | undefined) {
+    if (!file) return
+    setCameraError(null)
+    setCapturedBlob(file)
+    setPreviewUrl(URL.createObjectURL(file))
+    setCaptured(true)
+  }
 
   function stopStream() {
     streamRef.current?.getTracks().forEach(t => t.stop())
@@ -2287,45 +2579,76 @@ function CameraScreen({
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                className="absolute inset-0 w-full h-full object-cover"
-              />
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
-              </div>
-              <div className="absolute bottom-4 left-0 right-0 flex justify-center">
-                <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
-                  <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+            {canUseGetUserMedia ? (
+              <>
+                <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
+                  <video
+                    ref={videoRef}
+                    playsInline
+                    muted
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
+                  </div>
+                  <div className="absolute bottom-4 left-0 right-0 flex justify-center">
+                    <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
+                      <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-            {cameraError && (
-              <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                {cameraError && (
+                  <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { icon: "💡", tip: "Boa iluminação frontal" },
+                    { icon: "😐", tip: "Expressão neutra" },
+                    { icon: "🎯", tip: "Rosto centralizado" },
+                  ].map(({ icon, tip }) => (
+                    <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
+                      <p className="text-xl mb-1">{icon}</p>
+                      <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-center pt-2">
+                  <button onClick={takePhoto}
+                    className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
+                    <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
+                      <Camera className="w-7 h-7 text-white" />
+                    </div>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="bg-white rounded-2xl border border-[#D1E8D7] p-4 flex flex-col items-center gap-3">
+                  <Camera className="w-10 h-10 text-[#2A7B3E]" />
+                  <p className="text-sm text-[#0D1E12] font-semibold text-center">
+                    Tire uma foto com a câmera do seu dispositivo
+                  </p>
+                  <p className="text-xs text-[#4E6859] text-center leading-relaxed">
+                    Toque no botão abaixo para abrir a câmera. Boa iluminação frontal, rosto centralizado, sem óculos de sol ou chapéu.
+                  </p>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="user"
+                    className="hidden"
+                    aria-label="Tirar foto PPI"
+                    onChange={(e) => handleNativeFile(e.target.files?.[0])}
+                  />
+                  <Btn v="primary" cls="w-full h-12" onClick={() => fileInputRef.current?.click()}>
+                    <Camera className="w-5 h-5" /> Abrir câmera
+                  </Btn>
+                </div>
+                {cameraError && (
+                  <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                )}
+              </>
             )}
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { icon: "💡", tip: "Boa iluminação frontal" },
-                { icon: "😐", tip: "Expressão neutra" },
-                { icon: "🎯", tip: "Rosto centralizado" },
-              ].map(({ icon, tip }) => (
-                <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
-                  <p className="text-xl mb-1">{icon}</p>
-                  <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-center pt-2">
-              <button onClick={takePhoto}
-                className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
-                <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
-                  <Camera className="w-7 h-7 text-white" />
-                </div>
-              </button>
-            </div>
           </div>
         )}
       </div>

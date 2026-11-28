@@ -110,3 +110,49 @@ npm run test -w candidate-app
 ```
 
 Requer Postgres acessível com as variáveis de `.env` (`DATABASE_HOST=localhost` se o banco estiver no host).
+
+
+
+## Production Deployment & Frontend API Configuration
+
+### How `NEXT_PUBLIC_API_URL` Works (Build-Time Inlining)
+In Next.js, `NEXT_PUBLIC_*` variables are **inlined into the browser JavaScript bundle at Docker build time (`next build`)**, not read when the container starts. Changing `NEXT_PUBLIC_API_URL` in the VPS `.env` file will **not** update pre-built GHCR images.
+
+If `NEXT_PUBLIC_API_URL` resolves to empty during the GitHub Actions build, both frontends will make relative API requests (`/login`, `/ofertas`, `/carrossel`) to their own ports (`:3000` / `:3001`) instead of the NestJS backend (`:5005`).
+
+---
+
+### 1. Set the GitHub Actions Repository Variable
+1. Go to **Settings → Secrets and variables → Actions → Variables** in the GitHub repository.
+2. Under **Repository variables** (do **not** use *Secrets* or *Environment variables*, because `.github/workflows/docker-publish.yml` reads `vars.NEXT_PUBLIC_API_URL` at the repository scope without an `environment:` block), click **New repository variable**:
+   - **Name:** `NEXT_PUBLIC_API_URL`
+   - **Value:** `http://<VPS_IP>:5005` *(or `https://api.<domain>` with HTTPS — do **not** add a trailing slash)*
+
+---
+
+### 2. Rebuild and Push the Frontend Images
+1. Open **Actions → Build and Push Docker Images** on GitHub.
+2. Click **Run workflow**, choose your target branch, and wait for the build to complete.
+   - *Whenever `NEXT_PUBLIC_API_URL` changes (such as switching from HTTP to HTTPS), you must re-run this workflow to bake the new URL into the images.*
+
+---
+
+### 3. Pull and Restart Frontends on the VPS (Without Losing DB Data)
+Run the following commands in `/processo-seletivo-inteligente` on the VPS. Never run `docker compose down -v`, as that deletes the PostgreSQL volume.
+
+```bash
+# 1. Pull the updated frontend images from GHCR
+docker compose -f docker-compose.yaml -f docker-compose.prod.yaml pull admin-web candidate-app
+
+# 2. (Optional) Confirm the backend URL was baked into the bundle
+docker run --rm ghcr.io/what-if-junior/processo-seletivo-inteligente-admin-web:latest \
+  grep -rn "216.238.111.85:5005" apps/admin-web/.next/ | head -n 3
+
+# 3. Recreate only the frontend containers (leaves postgres and backend untouched)
+docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --no-deps --force-recreate admin-web candidate-app
+```
+
+---
+
+### 4. Clear Browser Cache After Redeploying
+Browsers cache hashed Next.js static chunks (`_next/static/chunks/*`). After pulling a rebuilt frontend image, hard-refresh the page (`Ctrl + Shift + R` / `Cmd + Shift + R`) to force the browser to load the updated bundle.

@@ -51,6 +51,7 @@ O backend lê as seguintes variáveis (todas já presentes em `.env.sample`):
 | `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n |
 | `N8N_PASSWORD` | senha Basic Auth; mantenha apenas no `.env` |
 | `N8N_EMAIL_ENDPOINT` | webhook de entrega de e-mail, independente do assistente (W31) |
+| `N8N_PPI_ANALYSIS_URL` | URL completa do webhook n8n de análise PPI (heteroidentificação); reutiliza `N8N_USER`/`N8N_PASSWORD` para Basic Auth |
 
 ## Desenvolvimento local (npm workspaces)
 
