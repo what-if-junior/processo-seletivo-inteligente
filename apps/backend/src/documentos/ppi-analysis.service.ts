@@ -127,6 +127,9 @@ export class PpiAnalysisService {
           );
           return null;
         }
+        this.logger.log(
+          `n8n PPI analysis OK para candidatura ${input.candidaturaId}: is_PPI=${body.is_PPI}`,
+        );
         return {
           is_PPI: body.is_PPI,
           nivel_confianca: body.nivel_confianca ?? '',

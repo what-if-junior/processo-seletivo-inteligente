@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   StreamableFile,
 } from '@nestjs/common';
@@ -103,6 +104,8 @@ export type ChecklistDocumentosResponse = {
 
 @Injectable()
 export class DocumentosService {
+  private readonly logger = new Logger(DocumentosService.name);
+
   constructor(
     @InjectRepository(Documento)
     private readonly documentoRepository: Repository<Documento>,
@@ -138,10 +141,28 @@ export class DocumentosService {
     doc: Documento,
     arquivo: Buffer,
   ): void {
-    if (!this.ppiAnalysisService.isConfigured()) return;
-    if (candidatura.tipo_vaga !== TipoVagaCandidatura.PPI) return;
-    if (!DocumentosService.PPI_DOC_TIPO_RE.test(doc.tipo_documento)) return;
+    if (!this.ppiAnalysisService.isConfigured()) {
+      this.logger.warn(
+        `PPI analysis skip: N8N_PPI_ANALYSIS_URL não configurado (doc ${doc.id})`,
+      );
+      return;
+    }
+    if (candidatura.tipo_vaga !== TipoVagaCandidatura.PPI) {
+      this.logger.warn(
+        `PPI analysis skip: tipo_vaga=${candidatura.tipo_vaga} não é PPI (doc ${doc.id})`,
+      );
+      return;
+    }
+    if (!DocumentosService.PPI_DOC_TIPO_RE.test(doc.tipo_documento)) {
+      this.logger.warn(
+        `PPI analysis skip: tipo_documento="${doc.tipo_documento}" não casa com regex (doc ${doc.id})`,
+      );
+      return;
+    }
 
+    this.logger.log(
+      `PPI analysis: enviando foto (doc ${doc.id}, candidatura ${doc.id_candidatura}, ${arquivo.length} bytes)`,
+    );
     void (async () => {
       try {
         const result = await this.ppiAnalysisService.analyzePpiPhoto({
@@ -152,14 +173,24 @@ export class DocumentosService {
           sizeBytes: arquivo.length,
           dataBase64: arquivo.toString('base64'),
         });
-        if (!result) return;
+        if (!result) {
+          this.logger.warn(
+            `PPI analysis: sem resultado (doc ${doc.id}) — ver logs do PpiAnalysisService`,
+          );
+          return;
+        }
         const { sugestao_ia } = applySugestaoIaSemDecisao({
           status_documento: doc.status_documento,
           sugestao_ia: JSON.stringify(result),
         });
         await this.documentoRepository.update(doc.id, { sugestao_ia });
-      } catch {
-        // Fail-open: análise nunca deve derrubar o fluxo de upload.
+        this.logger.log(
+          `PPI analysis: sugestao_ia gravada (doc ${doc.id}, is_PPI=${result.is_PPI})`,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `PPI analysis: erro ao gravar resultado (doc ${doc.id}): ${String(err)}`,
+        );
       }
     })();
   }
