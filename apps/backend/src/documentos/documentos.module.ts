@@ -5,6 +5,7 @@ import { DocumentoAuditoria } from './entities/documento-auditoria.entity';
 import { MotivoHomologacaoDocumento } from './entities/motivo-homologacao-documento.entity';
 import { DocumentosService } from './documentos.service';
 import { DocumentosController } from './documentos.controller';
+import { PpiAnalysisService } from './ppi-analysis.service';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { CronogramaModule } from '../cronograma/cronograma.module';
 import { TipoDocumento } from '../tipos-documento/entities/tipo-documento.entity';
@@ -27,7 +28,7 @@ import { ConfiguracaoEntregaDocumental } from '../entrega-documental/entities/co
     NotificacoesModule,
   ],
   controllers: [DocumentosController],
-  providers: [DocumentosService],
+  providers: [DocumentosService, PpiAnalysisService],
   exports: [DocumentosService],
 })
 export class DocumentosModule {}

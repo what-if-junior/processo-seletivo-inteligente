@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { FaseDocumento, ModoEntrega, StatusCandidatura, StatusDocumento, SubtipoEntregaOnline } from '@repo/types';
+import { FaseDocumento, ModoEntrega, StatusCandidatura, StatusDocumento, SubtipoEntregaOnline, TipoVagaCandidatura } from '@repo/types';
 import { Documento } from './entities/documento.entity';
 import { DocumentoAuditoria } from './entities/documento-auditoria.entity';
 import { MotivoHomologacaoDocumento } from './entities/motivo-homologacao-documento.entity';
@@ -16,6 +16,7 @@ import { TipoDocumento } from '../tipos-documento/entities/tipo-documento.entity
 import { ConfiguracaoEntregaDocumental } from '../entrega-documental/entities/configuracao-entrega-documental.entity';
 import { DocumentosContaService } from '../tipos-documento-base/documentos-conta.service';
 import { DocumentosService } from './documentos.service';
+import { PpiAnalysisService } from './ppi-analysis.service';
 
 describe('DocumentosService', () => {
   let service: DocumentosService;
@@ -48,6 +49,9 @@ describe('DocumentosService', () => {
 
   const getJanelaPorTipo = jest.fn();
 
+  const ppiIsConfigured = jest.fn();
+  const ppiAnalyze = jest.fn();
+
   beforeEach(async () => {
     jest.clearAllMocks();
     getJanelaPorTipo.mockResolvedValue({ aberta: true, etapa: { id: 1 } });
@@ -67,6 +71,7 @@ describe('DocumentosService', () => {
             find: findDoc,
             findOne: findOneDoc,
             createQueryBuilder,
+            update: jest.fn().mockResolvedValue({ affected: 1 }),
           },
         },
         {
@@ -100,6 +105,10 @@ describe('DocumentosService', () => {
         {
           provide: NotificacoesService,
           useValue: { notifyUser },
+        },
+        {
+          provide: PpiAnalysisService,
+          useValue: { isConfigured: ppiIsConfigured, analyzePpiPhoto: ppiAnalyze },
         },
       ],
     }).compile();
@@ -154,6 +163,80 @@ describe('DocumentosService', () => {
     expect(result.id).toBe(9);
     expect((result as Documento & { arquivo?: Buffer }).arquivo).toBeUndefined();
     expect(saveAudit).toHaveBeenCalled();
+  });
+
+  it('triggers PPI analysis for a PPI camera photo (background)', async () => {
+    ppiIsConfigured.mockReturnValue(true);
+    ppiAnalyze.mockResolvedValue({
+      is_PPI: true,
+      nivel_confianca: '95%',
+      justificativa: 'traços compatíveis',
+      informativo_responsabilidade: 'pré-avaliação',
+    });
+    findOneCand.mockResolvedValue(
+      stubCandidatura({ tipo_vaga: TipoVagaCandidatura.PPI }),
+    );
+    findOneDoc.mockResolvedValue(null);
+    saveDoc.mockImplementation(async (row: Documento) => ({ ...row, id: 10 }));
+
+    await service.create({
+      id_candidatura: 1,
+      tipo_documento: 'Foto para Autodeclaração Étnico-Racial',
+      nome_arquivo: 'ppi-autodeclaracao.jpg',
+      arquivo: Buffer.from('jpeg-bytes'),
+      mime: 'image/jpeg',
+      id_usuario: 10,
+    });
+
+    // Background task is fire-and-forget; flush microtasks to let it run.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ppiAnalyze).toHaveBeenCalledWith(
+      expect.objectContaining({
+        candidaturaId: 1,
+        documentType: 'ppi_photo',
+        dataBase64: Buffer.from('jpeg-bytes').toString('base64'),
+      }),
+    );
+  });
+
+  it('does not trigger PPI analysis for non-PPI candidatura', async () => {
+    ppiIsConfigured.mockReturnValue(true);
+    findOneCand.mockResolvedValue(stubCandidatura({ tipo_vaga: TipoVagaCandidatura.AC }));
+    findOneDoc.mockResolvedValue(null);
+    saveDoc.mockImplementation(async (row: Documento) => ({ ...row, id: 11 }));
+
+    await service.create({
+      id_candidatura: 1,
+      tipo_documento: 'Foto para Autodeclaração Étnico-Racial',
+      nome_arquivo: 'foto.jpg',
+      arquivo: Buffer.from('jpeg-bytes'),
+      mime: 'image/jpeg',
+      id_usuario: 10,
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ppiAnalyze).not.toHaveBeenCalled();
+  });
+
+  it('does not trigger PPI analysis when n8n is not configured', async () => {
+    ppiIsConfigured.mockReturnValue(false);
+    findOneCand.mockResolvedValue(
+      stubCandidatura({ tipo_vaga: TipoVagaCandidatura.PPI }),
+    );
+    findOneDoc.mockResolvedValue(null);
+    saveDoc.mockImplementation(async (row: Documento) => ({ ...row, id: 12 }));
+
+    await service.create({
+      id_candidatura: 1,
+      tipo_documento: 'Foto para Autodeclaração Étnico-Racial',
+      nome_arquivo: 'foto.jpg',
+      arquivo: Buffer.from('jpeg-bytes'),
+      mime: 'image/jpeg',
+      id_usuario: 10,
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ppiAnalyze).not.toHaveBeenCalled();
   });
 
   it('rejects empty or oversized uploads', async () => {

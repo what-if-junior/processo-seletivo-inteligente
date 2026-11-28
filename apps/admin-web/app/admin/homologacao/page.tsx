@@ -16,6 +16,25 @@ import {
 } from "../../../lib/homologacao-api";
 import { STATUS_DOCUMENTO_LABELS } from "../../../lib/status";
 
+/** Resultado estruturado da análise PPI gravado em `sugestao_ia` (JSON). */
+type PpiSugestao = {
+  is_PPI?: boolean;
+  nivel_confianca?: string;
+  justificativa?: string;
+  informativo_responsabilidade?: string;
+};
+
+/** Tenta interpretar `sugestao_ia` como o JSON da análise PPI; null se não for. */
+function parsePpiSugestao(raw: string | null | undefined): PpiSugestao | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as PpiSugestao;
+    return typeof parsed.is_PPI === "boolean" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function HomologacaoPage() {
   const { push } = useToast();
   const [rows, setRows] = useState<FilaDocumento[]>([]);
@@ -322,6 +341,40 @@ export default function HomologacaoPage() {
                       #{doc.id} · {doc.nome_arquivo}
                       {doc.sugestao_ia ? " · sugestão IA (não decide)" : ""}
                     </p>
+                    {(() => {
+                      const ppi = parsePpiSugestao(doc.sugestao_ia);
+                      if (!ppi) return null;
+                      return (
+                        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-semibold ${
+                                ppi.is_PPI
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : "bg-red-100 text-red-700"
+                              }`}
+                            >
+                              {ppi.is_PPI ? "Pré-avaliação: PPI" : "Pré-avaliação: não-PPI"}
+                            </span>
+                            {ppi.nivel_confianca ? (
+                              <span className="text-slate-500">
+                                confiança {ppi.nivel_confianca}
+                              </span>
+                            ) : null}
+                          </div>
+                          {ppi.justificativa ? (
+                            <p className="mt-1.5 text-slate-700">
+                              {ppi.justificativa}
+                            </p>
+                          ) : null}
+                          {ppi.informativo_responsabilidade ? (
+                            <p className="mt-1.5 text-slate-500 italic">
+                              {ppi.informativo_responsabilidade}
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-3 py-3">
                     <p>{doc.candidatura?.usuario?.nome ?? "—"}</p>

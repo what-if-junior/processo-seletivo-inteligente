@@ -14,6 +14,7 @@ import {
   StatusDocumento,
   SubtipoEntregaOnline,
   TipoEtapaCronograma,
+  TipoVagaCandidatura,
 } from '@repo/types';
 import { Documento } from './entities/documento.entity';
 import { DocumentoAuditoria } from './entities/documento-auditoria.entity';
@@ -36,6 +37,7 @@ import {
 } from './documentos-reuse.util';
 import { DecidirDocumentoDto } from './dto/decidir-documento.dto';
 import { ReutilizarDocumentoDto } from './dto/reutilizar-documento.dto';
+import { PpiAnalysisService } from './ppi-analysis.service';
 
 export type UploadDocumentoInput = {
   id_candidatura: number;
@@ -117,7 +119,50 @@ export class DocumentosService {
     private readonly documentosContaService: DocumentosContaService,
     private readonly cronogramaService: CronogramaService,
     private readonly notificacoesService: NotificacoesService,
+    private readonly ppiAnalysisService: PpiAnalysisService,
   ) {}
+
+  /** Regex para identificar tipos de documento de foto/autodeclaração PPI. */
+  private static readonly PPI_DOC_TIPO_RE =
+    /foto|facial|autodeclara|ppi|c[aâ]mera/i;
+
+  /**
+   * Dispara a análise PPI em background (não bloqueia o upload).
+   *
+   * Só roda quando: (1) o webhook n8n está configurado, (2) a candidatura é
+   * PPI e (3) o tipo de documento é uma foto/autodeclaração. O resultado é
+   * gravado em `sugestao_ia` como JSON — nunca altera o status (W28).
+   */
+  private schedulePpiAnalysis(
+    candidatura: Candidatura,
+    doc: Documento,
+    arquivo: Buffer,
+  ): void {
+    if (!this.ppiAnalysisService.isConfigured()) return;
+    if (candidatura.tipo_vaga !== TipoVagaCandidatura.PPI) return;
+    if (!DocumentosService.PPI_DOC_TIPO_RE.test(doc.tipo_documento)) return;
+
+    void (async () => {
+      try {
+        const result = await this.ppiAnalysisService.analyzePpiPhoto({
+          candidaturaId: doc.id_candidatura,
+          documentType: 'ppi_photo',
+          fileName: doc.nome_arquivo,
+          mimeType: doc.mime ?? 'image/jpeg',
+          sizeBytes: arquivo.length,
+          dataBase64: arquivo.toString('base64'),
+        });
+        if (!result) return;
+        const { sugestao_ia } = applySugestaoIaSemDecisao({
+          status_documento: doc.status_documento,
+          sugestao_ia: JSON.stringify(result),
+        });
+        await this.documentoRepository.update(doc.id, { sugestao_ia });
+      } catch {
+        // Fail-open: análise nunca deve derrubar o fluxo de upload.
+      }
+    })();
+  }
 
   private stripBinary(doc: Documento): Documento {
     const { arquivo: _a, anexo_decisao: _b, ...rest } = doc as Documento & {
@@ -456,6 +501,8 @@ export class DocumentosService {
       detalhe: `mime=${mime}; bytes=${input.arquivo.length}`,
     });
 
+    this.schedulePpiAnalysis(candidatura, saved, input.arquivo);
+
     const espelho = await this.maybeEspelharMeusDados({
       id_usuario: input.id_usuario,
       id_edital: candidatura.id_edital,
@@ -518,6 +565,8 @@ export class DocumentosService {
       id_usuario: input.id_usuario ?? null,
       detalhe: `from_status=${previousStatus}; mime=${mime}; bytes=${input.arquivo.length}`,
     });
+
+    this.schedulePpiAnalysis(candidatura, saved, input.arquivo);
 
     const espelho = await this.maybeEspelharMeusDados({
       id_usuario: input.id_usuario,

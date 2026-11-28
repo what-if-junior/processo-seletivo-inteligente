@@ -106,7 +106,15 @@ export class UserService {
     }
 
     if (endereco) {
-      user.enderecos = [endereco as never];
+      const existing = user.enderecos?.[0];
+      if (existing) {
+        // Atualiza o endereço existente no lugar, preservando id e id_usuario
+        // (evita INSERT órfão com id_usuario NULL → 500).
+        Object.assign(existing, endereco);
+      } else {
+        // Novo endereço: define a FK para o cascade insert não falhar.
+        user.enderecos = [{ ...endereco, id_usuario: id } as never];
+      }
     }
 
     await this.userRepository.save(user);
