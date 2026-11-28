@@ -40,6 +40,7 @@ describe('AssistantService', () => {
     create: jest.fn((x) => x),
     save: jest.fn(async (x) => ({ id: 1, ...x })),
     find: jest.fn(),
+    query: jest.fn(),
   };
 
   const editalRepo = {
@@ -116,6 +117,7 @@ describe('AssistantService', () => {
         N8N_USER: 'n8n-user',
         N8N_PASSWORD: 'n8n-pass',
         N8N_INGEST_URL: '/webhook/ingest',
+        N8N_KB_INGEST_URL: null,
       };
       return map[key] ?? null;
     });
@@ -314,11 +316,24 @@ describe('AssistantService', () => {
         id_edital: 5,
         operacao: 'insert',
         status: 'pendente',
+        source_id: null,
       });
       expect(ingestaoRepo.save).toHaveBeenCalledWith({
         id_edital: 5,
         operacao: 'insert',
         status: 'pendente',
+        source_id: null,
+      });
+    });
+
+    it('#9b stores source_id when provided', async () => {
+      await service.enqueueIngestao(5, 'insert', 'edital-001-2026');
+
+      expect(ingestaoRepo.create).toHaveBeenCalledWith({
+        id_edital: 5,
+        operacao: 'insert',
+        status: 'pendente',
+        source_id: 'edital-001-2026',
       });
     });
   });
@@ -426,6 +441,137 @@ describe('AssistantService', () => {
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(result).toEqual({ enviados: 0, erros: 0, detalhes: [] });
+    });
+  });
+
+  describe('flushIngestoes (kb-ingest)', () => {
+    function mockKbIngestConfig() {
+      configService.get.mockImplementation((key: string) => {
+        const map: Record<string, string | null> = {
+          N8N_BASE_URL: null,
+          N8N_CHAT_URL: null,
+          N8N_INGEST_URL: null,
+          N8N_KB_INGEST_URL: 'http://n8n.local/webhook/kb-ingest',
+          N8N_USER: 'n8n-user',
+          N8N_PASSWORD: 'n8n-pass',
+        };
+        return map[key] ?? null;
+      });
+    }
+
+    it('#16 sends kb-ingest contract for insert', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 1,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
+
+      const result = await service.flushIngestoes();
+
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'http://n8n.local/webhook/kb-ingest',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
+      expect(body).toEqual({
+        source_id: 'edital-001-2026',
+        title: '001/2026',
+        source_url: 'https://example.com/edital.pdf',
+        data: {
+          id: 10,
+          numero_ano: '001/2026',
+          metodo_selecao: MetodoSelecao.ALEATORIO,
+          termos_modo: TermosModo.URL,
+          termos_valor: 'https://example.com/termos.pdf',
+          link_oficial: 'https://example.com/edital.pdf',
+          publicado: true,
+          inscricoes_abertas: true,
+        },
+      });
+      expect(result.enviados).toBe(1);
+      expect(result.erros).toBe(0);
+    });
+
+    it('#17 delete removes vectors directly from Postgres by source_id', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 2,
+          id_edital: 10,
+          operacao: 'delete',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      ingestaoRepo.query.mockResolvedValue([]);
+
+      const result = await service.flushIngestoes();
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+        ['edital-001-2026'],
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.enviados).toBe(1);
+      expect(result.erros).toBe(0);
+    });
+
+    it('#18 delete resolves source_id from edital when queue has none', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 3,
+          id_edital: 10,
+          operacao: 'delete',
+          status: 'pendente',
+          source_id: null,
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      ingestaoRepo.query.mockResolvedValue([]);
+
+      await service.flushIngestoes();
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+        ['edital-001-2026'],
+      );
+    });
+
+    it('#19 marks erro when kb-ingest lacks credentials', async () => {
+      configService.get.mockImplementation((key: string) =>
+        key === 'N8N_KB_INGEST_URL'
+          ? 'http://n8n.local/webhook/kb-ingest'
+          : null,
+      );
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 4,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+
+      const result = await service.flushIngestoes();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.erros).toBe(1);
+      expect(ingestaoRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 4,
+          status: 'erro',
+          erro: 'N8N_KB_INGEST_URL sem credenciais Basic Auth',
+        }),
+      );
     });
   });
 

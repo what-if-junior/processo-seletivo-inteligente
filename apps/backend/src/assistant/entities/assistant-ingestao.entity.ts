@@ -27,6 +27,10 @@ export class AssistantIngestao {
   @Column({ type: 'varchar', length: 16 })
   operacao: AssistantOperacao;
 
+  /** Stable source_id for the kb-ingest webhook (dedup/re-index). NULL for legacy rows. */
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  source_id?: string | null;
+
   /** pendente|enviado|erro — flush query reads WHERE status = 'pendente'. */
   @Column({ type: 'varchar', length: 16, default: 'pendente' })
   status: AssistantIngestaoStatus;

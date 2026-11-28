@@ -1,11 +1,13 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
+import { Interval } from '@nestjs/schedule';
 import { Repository } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import {
@@ -37,6 +39,24 @@ const STATUS_CANDIDATURA_ATIVOS = new Set<StatusCandidatura>([
 /** Mensagem genérica usada quando nenhuma FAQ casa com a pergunta. */
 const FALLBACK_MENSAGEM =
   'Ainda não tenho essa informação. Fale com a central de atendimento ou consulte o edital oficial.';
+
+/** Intervalo (ms) do flush automático da fila de ingestão RAG. */
+const INGESTAO_FLUSH_INTERVAL_MS = 15 * 60 * 1000;
+
+/** Prefixo do source_id usado no webhook kb-ingest para dedup/re-index. */
+const SOURCE_ID_PREFIX = 'edital-';
+
+/** Normaliza o numero_ano em um source_id estável e seguro para o kb-ingest. */
+export function editalSourceId(numeroAno: string): string {
+  return (
+    SOURCE_ID_PREFIX +
+    numeroAno
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+  );
+}
 
 /** Payload decodificado do JWT do candidato. */
 type JwtPayload = { sub: number | string; email?: string };
@@ -85,6 +105,8 @@ export interface FlushIngestoesResult {
  */
 @Injectable()
 export class AssistantService {
+  private readonly logger = new Logger(AssistantService.name);
+
   constructor(
     @InjectRepository(AssistantInteracao)
     private readonly interacaoRepo: Repository<AssistantInteracao>,
@@ -211,26 +233,37 @@ export class AssistantService {
   /**
    * Enfileira uma operação de ingestão (insert|update|delete) de um edital
    * para sincronização posterior com o índice RAG do n8n.
+   *
+   * `sourceId` é o identificador estável usado pelo webhook kb-ingest para
+   * dedup/re-index; quando omitido, é derivado do `numero_ano` do edital.
    */
   async enqueueIngestao(
     editalId: number,
     operacao: AssistantOperacao,
+    sourceId?: string | null,
   ): Promise<AssistantIngestao> {
     return this.ingestaoRepo.save(
       this.ingestaoRepo.create({
         id_edital: editalId,
         operacao,
         status: 'pendente',
+        source_id: sourceId ?? null,
       }),
     );
   }
 
   /**
-   * Descarrega a fila de ingestões pendentes para o webhook do n8n.
+   * Descarrega a fila de ingestões pendentes para o n8n.
    *
-   * Para cada item pendente: carrega o edital, monta o payload (id apenas para
-   * delete; metadados completos para insert/update) e envia via POST. Atualiza
-   * o status da fila para 'enviado' ou 'erro' conforme o resultado.
+   * Dois modos, escolhidos por configuração:
+   * - **kb-ingest** (quando `N8N_KB_INGEST_URL` está definido): envia o
+   *   contrato `{ source_id, title, source_url, data }` para o webhook
+   *   kb-ingest. `delete` remove os vetores diretamente do Postgres
+   *   (`psi_knowledge_base`) pelo `source_id`.
+   * - **legado** (fallback): envia a lista `[{ id, ... }]` para
+   *   `N8N_BASE_URL + N8N_INGEST_URL`, com `delete` como `[{ id }]`.
+   *
+   * Atualiza o status da fila para 'enviado' ou 'erro' conforme o resultado.
    */
   async flushIngestoes(): Promise<FlushIngestoesResult> {
     const pendentes = await this.ingestaoRepo.find({
@@ -242,17 +275,27 @@ export class AssistantService {
       return { enviados: 0, erros: 0, detalhes: [] };
     }
 
+    const kbIngestUrl = this.configService
+      .get<string>('N8N_KB_INGEST_URL')
+      ?.trim();
     const baseUrl = this.configService.get<string>('N8N_BASE_URL');
     const ingestUrl = this.configService.get<string>('N8N_INGEST_URL');
     const n8nUser = this.configService.get<string>('N8N_USER');
     const n8nPass = this.configService.get<string>('N8N_PASSWORD');
 
+    const useKbIngest = !!kbIngestUrl;
+
     // Sem configuração do n8n → marca tudo como erro e encerra.
-    if (!baseUrl || !ingestUrl || !n8nUser || !n8nPass) {
+    const configured = useKbIngest
+      ? !!n8nUser && !!n8nPass
+      : !!baseUrl && !!ingestUrl && !!n8nUser && !!n8nPass;
+    if (!configured) {
       const detalhes: FlushIngestoesResult['detalhes'] = [];
       for (const item of pendentes) {
         item.status = 'erro';
-        item.erro = 'N8N_INGEST_URL não configurado';
+        item.erro = useKbIngest
+          ? 'N8N_KB_INGEST_URL sem credenciais Basic Auth'
+          : 'N8N_INGEST_URL não configurado';
         await this.ingestaoRepo.save(item);
         detalhes.push({
           id: item.id,
@@ -272,6 +315,28 @@ export class AssistantService {
     const detalhes: FlushIngestoesResult['detalhes'] = [];
 
     for (const item of pendentes) {
+      if (useKbIngest) {
+        await this.flushKbIngestItem(
+          item,
+          kbIngestUrl as string,
+          auth,
+          (ok, erro) => {
+            if (ok) enviados++;
+            else erros++;
+            detalhes.push({
+              id: item.id,
+              id_edital: item.id_edital,
+              operacao: item.operacao,
+              status: item.status,
+              erro: erro ?? undefined,
+            });
+          },
+        );
+        continue;
+      }
+
+      // ── Modo legado ─────────────────────────────────────────────────────
+      const legacyUrl = (baseUrl ?? '') + (ingestUrl ?? '');
       let payload: object[];
       if (item.operacao === 'delete') {
         payload = [{ id: item.id_edital }];
@@ -310,7 +375,7 @@ export class AssistantService {
       }
 
       try {
-        const res = await globalThis.fetch(baseUrl + ingestUrl, {
+        const res = await globalThis.fetch(legacyUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -346,6 +411,146 @@ export class AssistantService {
     }
 
     return { enviados, erros, detalhes };
+  }
+
+  /**
+   * Processa um item da fila no modo kb-ingest.
+   *
+   * - `delete`: remove os vetores diretamente do Postgres pelo `source_id`
+   *   (o edital pode já ter sido apagado, então o `source_id` é resolvido a
+   *   partir da fila ou, em último caso, do `numero_ano` do edital).
+   * - `insert`/`update`: monta `{ source_id, title, source_url, data }` e
+   *   envia via POST ao webhook kb-ingest.
+   */
+  private async flushKbIngestItem(
+    item: AssistantIngestao,
+    kbIngestUrl: string,
+    auth: string,
+    onDone: (ok: boolean, erro?: string) => void,
+  ): Promise<void> {
+    if (item.operacao === 'delete') {
+      const sourceId = await this.resolveSourceId(item);
+      if (!sourceId) {
+        item.status = 'erro';
+        item.erro = 'source_id não resolvido para delete';
+        await this.ingestaoRepo.save(item);
+        onDone(false, item.erro);
+        return;
+      }
+
+      try {
+        await this.ingestaoRepo.query(
+          `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+          [sourceId],
+        );
+        item.status = 'enviado';
+        item.enviado_em = new Date();
+        item.erro = null;
+        await this.ingestaoRepo.save(item);
+        onDone(true);
+      } catch (err) {
+        item.status = 'erro';
+        item.erro = err instanceof Error ? err.message : String(err);
+        await this.ingestaoRepo.save(item);
+        onDone(false, item.erro);
+      }
+      return;
+    }
+
+    const edital = await this.editalRepo.findOne({
+      where: { id: item.id_edital },
+    });
+    if (!edital) {
+      item.status = 'erro';
+      item.erro = 'Edital não encontrado';
+      await this.ingestaoRepo.save(item);
+      onDone(false, item.erro);
+      return;
+    }
+
+    const sourceId = item.source_id ?? editalSourceId(edital.numero_ano);
+    const sourceUrl =
+      edital.link_oficial ??
+      (edital.termos_modo === 'URL' ? edital.termos_valor : null);
+
+    const body = {
+      source_id: sourceId,
+      title: edital.numero_ano,
+      source_url: sourceUrl,
+      data: {
+        id: edital.id,
+        numero_ano: edital.numero_ano,
+        metodo_selecao: edital.metodo_selecao,
+        termos_modo: edital.termos_modo,
+        termos_valor: edital.termos_valor,
+        link_oficial: edital.link_oficial,
+        publicado: edital.publicado,
+        inscricoes_abertas: edital.inscricoes_abertas,
+      },
+    };
+
+    try {
+      const res = await globalThis.fetch(kbIngestUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: auth,
+        },
+        body: JSON.stringify(body),
+      });
+
+      if (res.ok) {
+        item.status = 'enviado';
+        item.enviado_em = new Date();
+        item.erro = null;
+        await this.ingestaoRepo.save(item);
+        onDone(true);
+      } else {
+        item.status = 'erro';
+        item.erro = 'HTTP ' + res.status;
+        await this.ingestaoRepo.save(item);
+        onDone(false, item.erro);
+      }
+    } catch (err) {
+      item.status = 'erro';
+      item.erro = err instanceof Error ? err.message : String(err);
+      await this.ingestaoRepo.save(item);
+      onDone(false, item.erro);
+    }
+  }
+
+  /**
+   * Resolve o `source_id` de um item da fila: usa o valor armazenado na fila
+   * ou, se ausente, deriva do `numero_ano` do edital (quando ainda existe).
+   */
+  private async resolveSourceId(
+    item: AssistantIngestao,
+  ): Promise<string | null> {
+    if (item.source_id) {
+      return item.source_id;
+    }
+    const edital = await this.editalRepo.findOne({
+      where: { id: item.id_edital },
+    });
+    return edital ? editalSourceId(edital.numero_ano) : null;
+  }
+
+  /**
+   * Flush automático da fila de ingestão RAG a cada 15 minutos.
+   * Best-effort: falhas são logadas e a fila permanece para a próxima rodada.
+   */
+  @Interval(INGESTAO_FLUSH_INTERVAL_MS)
+  async autoFlushIngestoes(): Promise<void> {
+    try {
+      const result = await this.flushIngestoes();
+      if (result.enviados > 0 || result.erros > 0) {
+        this.logger.log(
+          `[assistant] flush automático RAG: ${result.enviados} enviados, ${result.erros} erros`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn('[assistant] falha no flush automático RAG', err);
+    }
   }
 
   /** Auditoria das interações de chat (admin) — últimas 200. */

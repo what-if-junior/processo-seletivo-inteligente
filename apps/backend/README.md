@@ -46,7 +46,8 @@ O backend lê as seguintes variáveis (todas já presentes em `.env.sample`):
 | `WEB_ORIGIN` | origens CORS permitidas (separadas por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
 | `N8N_BASE_URL` | URL base da instância n8n, sem a rota do webhook |
 | `N8N_CHAT_URL` | caminho do webhook de chat (ex.: `/webhook/chat`) |
-| `N8N_INGEST_URL` | caminho do webhook de ingestão RAG (ex.: `/webhook/ingest`) |
+| `N8N_INGEST_URL` | caminho do webhook de ingestão RAG legado (ex.: `/webhook/ingest`) |
+| `N8N_KB_INGEST_URL` | webhook kb-ingest (RAG) com contrato `{ source_id, title, source_url, data }`; quando definido, substitui o contrato legado |
 | `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n |
 | `N8N_PASSWORD` | senha Basic Auth; mantenha apenas no `.env` |
 | `N8N_EMAIL_ENDPOINT` | webhook de entrega de e-mail, independente do assistente (W31) |
@@ -140,16 +141,22 @@ O retorno de `POST /assistant/chat` inclui `resposta`, `messageId`,
 
 Quando os termos, flags de publicação/inscrição ou PDFs vigentes de um edital
 mudam, o backend enfileira uma operação local em `AssistantIngestoes`.
-`POST /assistant/ingestoes/flush` (JWT de gestor) envia cada item pendente em
-uma requisição POST autenticada ao webhook `N8N_INGEST_URL`. A resposta HTTP
-2xx marca a linha como enviada; outros status ou erros de rede marcam erro.
-O endpoint não é chamado automaticamente.
+`POST /assistant/ingestoes/flush` (JWT de gestor) envia cada item pendente ao
+n8n. A resposta HTTP 2xx marca a linha como enviada; outros status ou erros de
+rede marcam erro. Além do endpoint manual, um flush automático roda a cada
+15 minutos (best-effort).
 
-O corpo enviado é sempre uma lista com um objeto:
+Há dois contratos de envio, escolhidos por configuração:
+
+**kb-ingest (preferencial)** — quando `N8N_KB_INGEST_URL` está definido, cada
+item é enviado como um objeto único no formato do webhook kb-ingest:
 
 ```json
-[
-  {
+{
+  "source_id": "edital-001-2026",
+  "title": "001/2026",
+  "source_url": "https://example.org/edital.pdf",
+  "data": {
     "id": 123,
     "numero_ano": "001/2026",
     "metodo_selecao": "ALEATORIO",
@@ -159,14 +166,18 @@ O corpo enviado é sempre uma lista com um objeto:
     "publicado": true,
     "inscricoes_abertas": true
   }
-]
+}
 ```
 
-Para remoção, o objeto contém somente `id`, por exemplo `[{"id": 123}]`.
-Atualmente o payload não inclui o campo `operacao`: o fluxo de ingestão deve
-tratar o objeto completo como upsert e o objeto apenas com `id` como remoção.
-O backend lê a resposta apenas pelo status HTTP; não é necessário um formato
-JSON específico de confirmação.
+`source_id` é derivado do `numero_ano` (`edital-<numero_ano normalizado>`) e
+armazenado na fila no momento do enfileiramento. Reenviar o mesmo `source_id`
+substitui os vetores antigos (dedup/re-index). Para `delete`, o backend remove
+os vetores diretamente do Postgres (`psi_knowledge_base`) pelo `source_id` —
+não há chamada HTTP.
+
+**legado (fallback)** — sem `N8N_KB_INGEST_URL`, o backend envia a lista
+`[{ id, ... }]` para `N8N_BASE_URL + N8N_INGEST_URL`, com `delete` como
+`[{ "id": 123 }]`.
 
 Os endpoints de gestão `GET /assistant/auditoria` e
 `GET /assistant/ingestoes` exigem JWT de gestor e retornam até 200 registros

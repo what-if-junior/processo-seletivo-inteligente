@@ -31,6 +31,7 @@ export interface AssistantIngestao {
   id_edital: number;
   operacao: AssistantOperacao;
   status: AssistantIngestaoStatus;
+  source_id?: string | null;
   erro?: string | null;
   enviado_em?: Date | null;
   criado_em: Date;
