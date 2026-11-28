@@ -38,7 +38,7 @@ flowchart LR
 | Admin web | Next.js 15 (standalone) | 3000 | `apps/admin-web` |
 | Candidate PWA | Next.js 15 (standalone) + next-pwa | 3001 | `apps/candidate-app` |
 | Backend | NestJS 11 + TypeORM | 5005 | `apps/backend` |
-| Banco | Postgres 16.2 | 5432 | `database/*.sql` |
+| Banco | Postgres 16.2 + pgvector | 5432 | `database/*.sql` |
 | Admin DB | pgAdmin 4 (profile `tools`) | 5050 | imagem oficial |
 | Tipos | `@repo/types` | — | `packages/types` |
 

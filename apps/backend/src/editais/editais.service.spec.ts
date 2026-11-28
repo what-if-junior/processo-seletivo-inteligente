@@ -251,6 +251,7 @@ describe('EditaisService', () => {
       expect(assistantService.enqueueIngestao).toHaveBeenCalledWith(
         10,
         'update',
+        'edital-001-2026',
       );
     });
   });

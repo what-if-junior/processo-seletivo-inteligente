@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:16.2
+    # pgvector/pgvector é a imagem oficial do Postgres com a extensão `vector`
+    # pré-instalada — necessária para database/23_w34_knowledge_base.sql.
+    image: pgvector/pgvector:pg16
     ports:
       - "5432:5432"
     volumes:

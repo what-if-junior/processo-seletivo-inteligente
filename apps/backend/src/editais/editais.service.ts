@@ -20,7 +20,10 @@ import {
 import { TiposDocumentoBaseService } from '../tipos-documento-base/tipos-documento-base.service';
 import { CarrosselService } from '../carrossel/carrossel.service';
 import { NotificacoesService } from '../notificacoes/notificacoes.service';
-import { AssistantService } from '../assistant/assistant.service';
+import {
+  AssistantService,
+  editalSourceId,
+} from '../assistant/assistant.service';
 
 const PDF_MAGIC = Buffer.from('%PDF');
 const MAX_PDF_BYTES = 15 * 1024 * 1024;
@@ -185,7 +188,11 @@ export class EditaisService {
     const termosChanged =
       dto.termos_modo !== undefined || dto.termos_valor !== undefined;
     if (flagsChanged || termosChanged) {
-      await this.enqueueIngestaoBestEffort(id, 'update');
+      await this.enqueueIngestaoBestEffort(
+        id,
+        'update',
+        editalSourceId(saved.numero_ano),
+      );
     }
 
     let notificacao: Awaited<
@@ -228,12 +235,17 @@ export class EditaisService {
   }
 
   async remove(id: number): Promise<void> {
+    // Resolve o source_id antes de apagar, para o delete RAG ainda conseguir
+    // remover os vetores pelo identificador estável.
+    const edital = await this.editalRepository.findOne({ where: { id } });
+    const sourceId = edital ? editalSourceId(edital.numero_ano) : null;
+
     const result = await this.editalRepository.delete(id);
     if (result.affected === 0) {
       throw new NotFoundException(`Edital com id ${id} não encontrado`);
     }
     // REQ-7.x: enfileira remoção do índice RAG (best-effort).
-    await this.enqueueIngestaoBestEffort(id, 'delete');
+    await this.enqueueIngestaoBestEffort(id, 'delete', sourceId);
   }
 
   async uploadArquivo(
@@ -261,7 +273,14 @@ export class EditaisService {
     });
     const saved = await this.arquivoRepository.save(entity);
     // REQ-7.x: novo PDF vigente → enfileira ingestão no índice RAG (best-effort).
-    await this.enqueueIngestaoBestEffort(editalId, 'insert');
+    const edital = await this.editalRepository.findOne({
+      where: { id: editalId },
+    });
+    await this.enqueueIngestaoBestEffort(
+      editalId,
+      'insert',
+      edital ? editalSourceId(edital.numero_ano) : null,
+    );
     const metas = await this.listArquivos(editalId);
     const meta = metas.find((m) => m.id === saved.id);
     if (!meta) {
@@ -354,9 +373,10 @@ export class EditaisService {
   private async enqueueIngestaoBestEffort(
     editalId: number,
     operacao: AssistantOperacao,
+    sourceId?: string | null,
   ): Promise<void> {
     try {
-      await this.assistantService.enqueueIngestao(editalId, operacao);
+      await this.assistantService.enqueueIngestao(editalId, operacao, sourceId);
     } catch (err) {
       console.warn(
         `[assistant] falha ao enfileirar ingestão edital=${editalId} op=${operacao}`,
