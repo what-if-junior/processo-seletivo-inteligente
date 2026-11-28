@@ -420,11 +420,30 @@ function ChatModal({ onClose }: { onClose: () => void }) {
     { from: "bot", text: "Olá! Sou o assistente virtual do PSI-IFB. Como posso te ajudar hoje? 👋" }
   ])
   const [input, setInput] = useState("")
+  const [loading, setLoading] = useState(false)
+  const sessionIdRef = useRef<string | null>(null)
 
-  function send(text: string) {
-    if (!text.trim()) return
-    setMsgs(m => [...m, { from: "user", text }, { from: "bot", text: "Entendi! Vou verificar essa informação para você. Aguarde um momento..." }])
+  async function send(text: string) {
+    const trimmed = text.trim()
+    if (!trimmed || loading) return
+    setMsgs(m => [...m, { from: "user", text: trimmed }])
     setInput("")
+    setLoading(true)
+    try {
+      const res = await apiFetch<{ resposta: string; sessionId?: string }>("/assistant/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          chatInput: trimmed,
+          sessionId: sessionIdRef.current ?? undefined,
+        }),
+      })
+      if (res.sessionId) sessionIdRef.current = res.sessionId
+      setMsgs(m => [...m, { from: "bot", text: res.resposta }])
+    } catch {
+      setMsgs(m => [...m, { from: "bot", text: "Desculpe, não consegui responder agora. Tente novamente em instantes." }])
+    } finally {
+      setLoading(false)
+    }
   }
 
   return (
@@ -481,11 +500,12 @@ function ChatModal({ onClose }: { onClose: () => void }) {
             onChange={e => setInput(e.target.value)}
             onKeyDown={e => e.key === "Enter" && send(input)}
             placeholder="Digite sua dúvida…"
-            className="flex-1 h-10 px-3.5 rounded-xl bg-[#F0F6F2] border-2 border-transparent focus:border-[#2A7B3E] focus:ring-4 focus:ring-[#2A7B3E]/10 text-base text-[#0D1E12] placeholder:text-[#A8C4B0] focus:outline-none transition-all"
+            disabled={loading}
+            className="flex-1 h-10 px-3.5 rounded-xl bg-[#F0F6F2] border-2 border-transparent focus:border-[#2A7B3E] focus:ring-4 focus:ring-[#2A7B3E]/10 text-base text-[#0D1E12] placeholder:text-[#A8C4B0] focus:outline-none transition-all disabled:opacity-60"
           />
-          <button onClick={() => send(input)}
-            className="w-10 h-10 flex-shrink-0 flex items-center justify-center rounded-full bg-[#2A7B3E] text-white focus-visible:outline-2 focus-visible:outline-[#2A7B3E] active:scale-95 transition-transform">
-            <Send className="w-4 h-4" />
+          <button onClick={() => send(input)} disabled={loading}
+            className="w-10 h-10 flex-shrink-0 flex items-center justify-center rounded-full bg-[#2A7B3E] text-white focus-visible:outline-2 focus-visible:outline-[#2A7B3E] active:scale-95 transition-transform disabled:opacity-60">
+            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
           </button>
         </div>
       </div>

@@ -13,6 +13,7 @@ import { AssistantService } from './assistant.service';
 import { AssistantInteracao } from './entities/assistant-interacao.entity';
 import { AssistantIngestao } from './entities/assistant-ingestao.entity';
 import { Edital } from '../editais/entities/edital.entity';
+import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { User } from '../user/entities/user.entity';
 import { HubService } from '../hub/hub.service';
@@ -45,6 +46,18 @@ describe('AssistantService', () => {
 
   const editalRepo = {
     findOne: jest.fn(),
+  };
+
+  const editalArquivoQb = {
+    addSelect: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    orderBy: jest.fn().mockReturnThis(),
+    addOrderBy: jest.fn().mockReturnThis(),
+    getOne: jest.fn(),
+  };
+
+  const editalArquivoRepo = {
+    createQueryBuilder: jest.fn(() => editalArquivoQb),
   };
 
   const candidaturaRepo = {
@@ -92,6 +105,7 @@ describe('AssistantService', () => {
         { provide: getRepositoryToken(AssistantInteracao), useValue: interacaoRepo },
         { provide: getRepositoryToken(AssistantIngestao), useValue: ingestaoRepo },
         { provide: getRepositoryToken(Edital), useValue: editalRepo },
+        { provide: getRepositoryToken(EditalArquivo), useValue: editalArquivoRepo },
         { provide: getRepositoryToken(Candidatura), useValue: candidaturaRepo },
         { provide: getRepositoryToken(User), useValue: userRepo },
         { provide: JwtService, useValue: jwtService },
@@ -459,7 +473,7 @@ describe('AssistantService', () => {
       });
     }
 
-    it('#16 sends kb-ingest contract for insert', async () => {
+    it('#16 sends vigente PDF as multipart for insert', async () => {
       mockKbIngestConfig();
       ingestaoRepo.find.mockResolvedValue([
         {
@@ -471,6 +485,10 @@ describe('AssistantService', () => {
         },
       ]);
       editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalArquivoQb.getOne.mockResolvedValue({
+        id: 99,
+        arquivo: Buffer.from('%PDF-1.4 fake'),
+      });
       fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
 
       const result = await service.flushIngestoes();
@@ -479,6 +497,33 @@ describe('AssistantService', () => {
         'http://n8n.local/webhook/kb-ingest',
         expect.objectContaining({ method: 'POST' }),
       );
+      const init = fetchSpy.mock.calls[0][1];
+      expect(init.body).toBeInstanceOf(FormData);
+      expect(init.headers).toEqual({
+        Authorization:
+          'Basic ' + Buffer.from('n8n-user:n8n-pass').toString('base64'),
+      });
+      expect(result.enviados).toBe(1);
+      expect(result.erros).toBe(0);
+    });
+
+    it('#16b falls back to JSON metadata when no vigente PDF', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 1,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalArquivoQb.getOne.mockResolvedValue(null);
+      fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
+
+      const result = await service.flushIngestoes();
+
       const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
       expect(body).toEqual({
         source_id: 'edital-001-2026',

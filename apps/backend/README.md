@@ -106,6 +106,13 @@ ao webhook configurado em `N8N_CHAT_URL` um JSON com estes campos:
 }
 ```
 
+> **Importante — tipo de nó no n8n.** O backend fala um contrato JSON simples
+> (request `{ chatInput, ... }` → response `{ output }`). Use um nó **Webhook**
+> comum (não o nó `Chat Trigger` do `@n8n/chat`, que usa o protocolo de
+> streaming do widget `@n8n/chat` e não é compatível com este contrato). O
+> `N8N_CHAT_URL` deve apontar para o caminho do Webhook (ex.: `/webhook/chat`),
+> com Basic Auth habilitado (`N8N_USER` / `N8N_PASSWORD`).
+
 `sessionId`, `pageId` e `audio` são omitidos quando não foram informados.
 `audio`, quando presente, é base64 e tem limite de 25 MiB. Com JWT válido, o
 backend acrescenta `email`, `cidade` e `candidaturasAtivas` com o contexto do

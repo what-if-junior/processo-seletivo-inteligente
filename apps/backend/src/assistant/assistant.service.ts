@@ -21,6 +21,7 @@ import { AssistantIngestao } from './entities/assistant-ingestao.entity';
 import { ChatDto } from './dto/chat.dto';
 import { FeedbackDto } from './dto/feedback.dto';
 import { Edital } from '../editais/entities/edital.entity';
+import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { User } from '../user/entities/user.entity';
 import { HubService } from '../hub/hub.service';
@@ -114,6 +115,8 @@ export class AssistantService {
     private readonly ingestaoRepo: Repository<AssistantIngestao>,
     @InjectRepository(Edital)
     private readonly editalRepo: Repository<Edital>,
+    @InjectRepository(EditalArquivo)
+    private readonly editalArquivoRepo: Repository<EditalArquivo>,
     @InjectRepository(Candidatura)
     private readonly candidaturaRepo: Repository<Candidatura>,
     @InjectRepository(User)
@@ -419,8 +422,9 @@ export class AssistantService {
    * - `delete`: remove os vetores diretamente do Postgres pelo `source_id`
    *   (o edital pode já ter sido apagado, então o `source_id` é resolvido a
    *   partir da fila ou, em último caso, do `numero_ano` do edital).
-   * - `insert`/`update`: monta `{ source_id, title, source_url, data }` e
-   *   envia via POST ao webhook kb-ingest.
+   * - `insert`/`update`: envia o PDF vigente do edital como multipart
+   *   (`source_id`, `title`, `source_url`, `file`) para o webhook kb-ingest.
+   *   Sem PDF vigente, cai para o payload JSON de metadados (`data`).
    */
   private async flushKbIngestItem(
     item: AssistantIngestao,
@@ -473,31 +477,57 @@ export class AssistantService {
       edital.link_oficial ??
       (edital.termos_modo === 'URL' ? edital.termos_valor : null);
 
-    const body = {
-      source_id: sourceId,
-      title: edital.numero_ano,
-      source_url: sourceUrl,
-      data: {
-        id: edital.id,
-        numero_ano: edital.numero_ano,
-        metodo_selecao: edital.metodo_selecao,
-        termos_modo: edital.termos_modo,
-        termos_valor: edital.termos_valor,
-        link_oficial: edital.link_oficial,
-        publicado: edital.publicado,
-        inscricoes_abertas: edital.inscricoes_abertas,
-      },
-    };
+    // PDF vigente (último inserido) → envia como multipart para indexar o
+    // conteúdo real do edital. Sem PDF, cai para metadados JSON.
+    const vigente = await this.editalArquivoRepo
+      .createQueryBuilder('a')
+      .addSelect('a.arquivo')
+      .where('a.id_edital = :id', { id: edital.id })
+      .orderBy('a.criado_em', 'DESC')
+      .addOrderBy('a.id', 'DESC')
+      .getOne();
 
     try {
-      const res = await globalThis.fetch(kbIngestUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: auth,
-        },
-        body: JSON.stringify(body),
-      });
+      let res: Response;
+      if (vigente?.arquivo) {
+        const form = new FormData();
+        form.append('source_id', sourceId);
+        form.append('title', edital.numero_ano);
+        if (sourceUrl) form.append('source_url', sourceUrl);
+        form.append(
+          'file',
+          new Blob([vigente.arquivo], { type: 'application/pdf' }),
+          `${sourceId}.pdf`,
+        );
+        res = await globalThis.fetch(kbIngestUrl, {
+          method: 'POST',
+          headers: { Authorization: auth },
+          body: form,
+        });
+      } else {
+        res = await globalThis.fetch(kbIngestUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: auth,
+          },
+          body: JSON.stringify({
+            source_id: sourceId,
+            title: edital.numero_ano,
+            source_url: sourceUrl,
+            data: {
+              id: edital.id,
+              numero_ano: edital.numero_ano,
+              metodo_selecao: edital.metodo_selecao,
+              termos_modo: edital.termos_modo,
+              termos_valor: edital.termos_valor,
+              link_oficial: edital.link_oficial,
+              publicado: edital.publicado,
+              inscricoes_abertas: edital.inscricoes_abertas,
+            },
+          }),
+        });
+      }
 
       if (res.ok) {
         item.status = 'enviado';

@@ -5,6 +5,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AssistantInteracao } from './entities/assistant-interacao.entity';
 import { AssistantIngestao } from './entities/assistant-ingestao.entity';
 import { Edital } from '../editais/entities/edital.entity';
+import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { User } from '../user/entities/user.entity';
 import { HubModule } from '../hub/hub.module';
@@ -17,6 +18,7 @@ import { AssistantController } from './assistant.controller';
       AssistantInteracao,
       AssistantIngestao,
       Edital,
+      EditalArquivo,
       Candidatura,
       User,
     ]),
