@@ -1136,17 +1136,20 @@ function WizardPpiPhoto({
   const [cameraError, setCameraError] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  // getUserMedia só existe em contexto seguro (HTTPS ou localhost). Em HTTP
+  // puro (protótipo), caímos no input nativo com `capture`, que abre a câmera
+  // do dispositivo sem exigir contexto seguro.
+  const canUseGetUserMedia =
+    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
 
   useEffect(() => {
-    if (!consented || captured) return
+    if (!consented || captured || !canUseGetUserMedia) return
     let cancelled = false
     ;(async () => {
       setCameraError(null)
       try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          setCameraError("Câmera indisponível neste dispositivo/navegador.")
-          return
-        }
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user" },
           audio: false,
@@ -1169,7 +1172,15 @@ function WizardPpiPhoto({
       streamRef.current?.getTracks().forEach(t => t.stop())
       streamRef.current = null
     }
-  }, [consented, captured])
+  }, [consented, captured, canUseGetUserMedia])
+
+  function handleNativeFile(file: File | undefined) {
+    if (!file) return
+    setCameraError(null)
+    onCapture(file)
+    setPreviewUrl(URL.createObjectURL(file))
+    setCaptured(true)
+  }
 
   function stopStream() {
     streamRef.current?.getTracks().forEach(t => t.stop())
@@ -1271,45 +1282,76 @@ function WizardPpiPhoto({
         </div>
       ) : (
         <div className="flex flex-col gap-4">
-          <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              className="absolute inset-0 w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
-            </div>
-            <div className="absolute bottom-4 left-0 right-0 flex justify-center">
-              <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
-                <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+          {canUseGetUserMedia ? (
+            <>
+              <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                  <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
+                </div>
+                <div className="absolute bottom-4 left-0 right-0 flex justify-center">
+                  <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
+                    <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
-          {cameraError && (
-            <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+              {cameraError && (
+                <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+              )}
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { icon: "💡", tip: "Boa iluminação frontal" },
+                  { icon: "😐", tip: "Expressão neutra" },
+                  { icon: "🎯", tip: "Rosto centralizado" },
+                ].map(({ icon, tip }) => (
+                  <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
+                    <p className="text-xl mb-1">{icon}</p>
+                    <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-center pt-2">
+                <button onClick={takePhoto}
+                  className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
+                  <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
+                    <Camera className="w-7 h-7 text-white" />
+                  </div>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bg-white rounded-2xl border border-[#D1E8D7] p-4 flex flex-col items-center gap-3">
+                <Camera className="w-10 h-10 text-[#2A7B3E]" />
+                <p className="text-sm text-[#0D1E12] font-semibold text-center">
+                  Tire uma foto com a câmera do seu dispositivo
+                </p>
+                <p className="text-xs text-[#4E6859] text-center leading-relaxed">
+                  Toque no botão abaixo para abrir a câmera. Boa iluminação frontal, rosto centralizado, sem óculos de sol ou chapéu.
+                </p>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="user"
+                  className="hidden"
+                  aria-label="Tirar foto PPI"
+                  onChange={(e) => handleNativeFile(e.target.files?.[0])}
+                />
+                <Btn v="primary" cls="w-full h-12" onClick={() => fileInputRef.current?.click()}>
+                  <Camera className="w-5 h-5" /> Abrir câmera
+                </Btn>
+              </div>
+              {cameraError && (
+                <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+              )}
+            </>
           )}
-          <div className="grid grid-cols-3 gap-2">
-            {[
-              { icon: "💡", tip: "Boa iluminação frontal" },
-              { icon: "😐", tip: "Expressão neutra" },
-              { icon: "🎯", tip: "Rosto centralizado" },
-            ].map(({ icon, tip }) => (
-              <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
-                <p className="text-xl mb-1">{icon}</p>
-                <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
-              </div>
-            ))}
-          </div>
-          <div className="flex items-center justify-center pt-2">
-            <button onClick={takePhoto}
-              className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
-              <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
-                <Camera className="w-7 h-7 text-white" />
-              </div>
-            </button>
-          </div>
         </div>
       )}
     </div>
@@ -2376,17 +2418,17 @@ function CameraScreen({
   const [cameraError, setCameraError] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const canUseGetUserMedia =
+    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia)
 
   useEffect(() => {
-    if (!consented || captured) return
+    if (!consented || captured || !canUseGetUserMedia) return
     let cancelled = false
     ;(async () => {
       setCameraError(null)
       try {
-        if (!navigator.mediaDevices?.getUserMedia) {
-          setCameraError("Câmera indisponível neste dispositivo/navegador.")
-          return
-        }
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user" },
           audio: false,
@@ -2409,7 +2451,15 @@ function CameraScreen({
       streamRef.current?.getTracks().forEach(t => t.stop())
       streamRef.current = null
     }
-  }, [consented, captured])
+  }, [consented, captured, canUseGetUserMedia])
+
+  function handleNativeFile(file: File | undefined) {
+    if (!file) return
+    setCameraError(null)
+    setCapturedBlob(file)
+    setPreviewUrl(URL.createObjectURL(file))
+    setCaptured(true)
+  }
 
   function stopStream() {
     streamRef.current?.getTracks().forEach(t => t.stop())
@@ -2529,45 +2579,76 @@ function CameraScreen({
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                className="absolute inset-0 w-full h-full object-cover"
-              />
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
-              </div>
-              <div className="absolute bottom-4 left-0 right-0 flex justify-center">
-                <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
-                  <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+            {canUseGetUserMedia ? (
+              <>
+                <div className="relative rounded-2xl overflow-hidden bg-[#0D1E12]" style={{ aspectRatio: "3/4" }}>
+                  <video
+                    ref={videoRef}
+                    playsInline
+                    muted
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                    <div className="w-44 h-56 rounded-full border-4 border-white/60 shadow-[0_0_0_1000px_rgba(0,0,0,0.4)]" />
+                  </div>
+                  <div className="absolute bottom-4 left-0 right-0 flex justify-center">
+                    <div className="bg-black/60 backdrop-blur-sm rounded-full px-4 py-2">
+                      <p className="text-white text-xs font-medium text-center">Centralize seu rosto na moldura</p>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-            {cameraError && (
-              <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                {cameraError && (
+                  <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { icon: "💡", tip: "Boa iluminação frontal" },
+                    { icon: "😐", tip: "Expressão neutra" },
+                    { icon: "🎯", tip: "Rosto centralizado" },
+                  ].map(({ icon, tip }) => (
+                    <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
+                      <p className="text-xl mb-1">{icon}</p>
+                      <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center justify-center pt-2">
+                  <button onClick={takePhoto}
+                    className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
+                    <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
+                      <Camera className="w-7 h-7 text-white" />
+                    </div>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="bg-white rounded-2xl border border-[#D1E8D7] p-4 flex flex-col items-center gap-3">
+                  <Camera className="w-10 h-10 text-[#2A7B3E]" />
+                  <p className="text-sm text-[#0D1E12] font-semibold text-center">
+                    Tire uma foto com a câmera do seu dispositivo
+                  </p>
+                  <p className="text-xs text-[#4E6859] text-center leading-relaxed">
+                    Toque no botão abaixo para abrir a câmera. Boa iluminação frontal, rosto centralizado, sem óculos de sol ou chapéu.
+                  </p>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="user"
+                    className="hidden"
+                    aria-label="Tirar foto PPI"
+                    onChange={(e) => handleNativeFile(e.target.files?.[0])}
+                  />
+                  <Btn v="primary" cls="w-full h-12" onClick={() => fileInputRef.current?.click()}>
+                    <Camera className="w-5 h-5" /> Abrir câmera
+                  </Btn>
+                </div>
+                {cameraError && (
+                  <p className="text-xs text-red-700" role="alert">{cameraError}</p>
+                )}
+              </>
             )}
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { icon: "💡", tip: "Boa iluminação frontal" },
-                { icon: "😐", tip: "Expressão neutra" },
-                { icon: "🎯", tip: "Rosto centralizado" },
-              ].map(({ icon, tip }) => (
-                <div key={tip} className="bg-white border border-[#D1E8D7] rounded-xl p-2.5 text-center">
-                  <p className="text-xl mb-1">{icon}</p>
-                  <p className="text-[10px] text-[#4E6859] font-medium leading-tight">{tip}</p>
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-center pt-2">
-              <button onClick={takePhoto}
-                className="w-20 h-20 rounded-full bg-white border-4 border-[#2A7B3E] flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-4 focus-visible:outline-[#2A7B3E] focus-visible:outline-offset-4">
-                <div className="w-14 h-14 rounded-full bg-[#2A7B3E] flex items-center justify-center">
-                  <Camera className="w-7 h-7 text-white" />
-                </div>
-              </button>
-            </div>
           </div>
         )}
       </div>
