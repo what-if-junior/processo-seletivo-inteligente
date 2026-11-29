@@ -25,7 +25,11 @@ describe("apiFetch", () => {
         headers: expect.any(Headers),
       }),
     );
-    const call = fetchMock.mock.calls[0];
+    // A primeira chamada pode ser /api/config (resolução da URL de runtime);
+    // seleciona a chamada real da API pelo path.
+    const call = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes("/candidaturas"),
+    );
     expect(call).toBeDefined();
     const headers = call![1].headers as Headers;
     expect(headers.get("Authorization")).toBe("Bearer tok");

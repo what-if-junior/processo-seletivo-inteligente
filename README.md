@@ -174,10 +174,29 @@ Requer Postgres acessível com as variáveis de `.env` (`DATABASE_HOST=localhost
 
 ## Production Deployment & Frontend API Configuration
 
-### How `NEXT_PUBLIC_API_URL` Works (Build-Time Inlining)
-In Next.js, `NEXT_PUBLIC_*` variables are **inlined into the browser JavaScript bundle at Docker build time (`next build`)**, not read when the container starts. Changing `NEXT_PUBLIC_API_URL` in the VPS `.env` file will **not** update pre-built GHCR images.
+### How the API URL reaches the browser
 
-If `NEXT_PUBLIC_API_URL` resolves to empty during the GitHub Actions build, both frontends will make relative API requests (`/login`, `/ofertas`, `/carrossel`) to their own ports (`:3000` / `:3001`) instead of the NestJS backend (`:5005`).
+There are **two** layers, and the runtime one wins:
+
+| Layer | Variable | When it is read | Can be changed without rebuild? |
+| --- | --- | --- | --- |
+| Build-time (fallback) | `NEXT_PUBLIC_API_URL` | `next build` — inlined into the JS bundle | ❌ no |
+| **Runtime (preferred)** | `API_URL` | every request, via `GET /api/config` | ✅ **yes** |
+
+Both frontends expose `GET /api/config`, which reads `API_URL` (a non-`NEXT_PUBLIC_`
+variable, so Next.js does **not** inline it) and returns `{ "apiUrl": "..." }`.
+On the first API call the browser fetches that endpoint once and uses the value
+for every subsequent request. `docker-compose.yaml` sets `API_URL` from
+`NEXT_PUBLIC_API_URL`, so a single `.env` entry drives both layers.
+
+> **Why this matters:** `NEXT_PUBLIC_*` is frozen at build time. If the GHCR
+> image was published with a wrong or empty URL, changing `.env` on the VPS used
+> to require a full CI rebuild. Now `docker compose up -d admin-web` is enough.
+
+If `NEXT_PUBLIC_API_URL` resolves to empty during the GitHub Actions build, the
+inlined value is `""` — and `"" ?? fallback` does **not** fall back (only `null`
+and `undefined` do). The code uses `||` so an empty build-arg degrades to
+`http://localhost:5005` instead of producing relative requests to `:3000`.
 
 ---
 
@@ -194,6 +213,9 @@ If `NEXT_PUBLIC_API_URL` resolves to empty during the GitHub Actions build, both
 2. Click **Run workflow**, choose your target branch, and wait for the build to complete.
    - *Whenever `NEXT_PUBLIC_API_URL` changes (such as switching from HTTP to HTTPS), you must re-run this workflow to bake the new URL into the images.*
 
+> **Shortcut:** if you only need to correct the URL, skip this step entirely and
+> set `NEXT_PUBLIC_API_URL` in the VPS `.env` — the runtime layer picks it up.
+
 ---
 
 ### 3. Pull and Restart Frontends on the VPS (Without Losing DB Data)
@@ -203,9 +225,9 @@ Run the following commands in `/processo-seletivo-inteligente` on the VPS. Never
 # 1. Pull the updated frontend images from GHCR
 docker compose -f docker-compose.yaml -f docker-compose.prod.yaml pull admin-web candidate-app
 
-# 2. (Optional) Confirm the backend URL was baked into the bundle
-docker run --rm ghcr.io/what-if-junior/processo-seletivo-inteligente-admin-web:latest \
-  grep -rn "216.238.111.85:5005" apps/admin-web/.next/ | head -n 3
+# 2. Confirm the runtime config endpoint returns the right URL
+curl -s http://localhost:3000/api/config   # → {"apiUrl":"http://<VPS_IP>:5005"}
+curl -s http://localhost:3001/api/config
 
 # 3. Recreate only the frontend containers (leaves postgres and backend untouched)
 docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --no-deps --force-recreate admin-web candidate-app
@@ -215,3 +237,31 @@ docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --no-dep
 
 ### 4. Clear Browser Cache After Redeploying
 Browsers cache hashed Next.js static chunks (`_next/static/chunks/*`). After pulling a rebuilt frontend image, hard-refresh the page (`Ctrl + Shift + R` / `Cmd + Shift + R`) to force the browser to load the updated bundle.
+
+---
+
+### 5. Diagnosing "Não foi possível autenticar"
+
+That message means `fetch()` **rejected** — no HTTP response at all. The login
+form now prints the URL it actually called plus the underlying error, e.g.:
+
+```
+Não foi possível autenticar. A API respondeu em http://10.0.0.5:5005/auth/login?
+Falha de rede: Failed to fetch. Verifique NEXT_PUBLIC_API_URL (inlinada no build),
+CORS (WEB_ORIGIN) e se a porta está aberta.
+```
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| URL is `http://localhost:5005` | build baked the dev default | set `NEXT_PUBLIC_API_URL` in `.env`, `docker compose up -d admin-web` |
+| URL is empty / request goes to `:3000/auth/login` | build-arg was empty | same as above (runtime layer overrides) |
+| Correct URL, `Failed to fetch` | CORS or port closed | add origin to `WEB_ORIGIN`, open port 5005 |
+| Correct URL, `Mixed Content` | HTTPS page + HTTP API | serve the API over HTTPS |
+| `Falha no login (HTTP 401)` | wrong credentials / missing user | `npm run db:seed-admin` |
+
+Verify the backend is reachable from the browser's network:
+
+```bash
+curl -i http://<VPS_IP>:5005/api          # expect 200
+curl -s http://<VPS_IP>:3000/api/config   # expect the same host:port
+```
