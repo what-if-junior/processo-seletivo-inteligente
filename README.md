@@ -254,26 +254,10 @@ CORS (WEB_ORIGIN) e se a porta está aberta.
 | What you see | Cause | Fix |
 | --- | --- | --- |
 | URL is `http://localhost:5005` | build baked the dev default | set `NEXT_PUBLIC_API_URL` in `.env`, `docker compose up -d admin-web` |
-| URL is `http://backend:5005` | stale compose with `API_URL: http://backend:5005` | update `docker-compose.yaml` (see below) |
 | URL is empty / request goes to `:3000/auth/login` | build-arg was empty | same as above (runtime layer overrides) |
 | Correct URL, `Failed to fetch` | CORS or port closed | add origin to `WEB_ORIGIN`, open port 5005 |
 | Correct URL, `Mixed Content` | HTTPS page + HTTP API | serve the API over HTTPS |
 | `Falha no login (HTTP 401)` | wrong credentials / missing user | `npm run db:seed-admin` |
-
-> **`http://backend:5005` is never valid for a browser.** `backend` is a Docker
-> service name, resolvable only inside the compose network. Older versions of
-> `docker-compose.yaml` hardcoded `API_URL: http://backend:5005`; a deploy copy
-> on the VPS may still have it. The code now rejects Docker service hostnames
-> (`backend`, `postgres`, `admin-web`, `candidate-app`, `pgadmin`) and falls back
-> to `NEXT_PUBLIC_API_URL`, but the compose file should still be corrected:
-
-```yaml
-# docker-compose.yaml — admin-web / candidate-app
-environment:
-  BACKEND_SERVICE_URL: ${BACKEND_SERVICE_URL}   # SSR only: http://backend:5005
-  NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}   # browser: http://<VPS_IP>:5005
-  API_URL: ${NEXT_PUBLIC_API_URL}               # runtime, same as browser URL
-```
 
 Verify the backend is reachable from the browser's network:
 
