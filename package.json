@@ -7,7 +7,11 @@
     "lint": "npm run lint --workspaces --if-present",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "check-types": "npm run check-types --workspaces --if-present",
-    "test": "npm run test -w backend && npm run test -w candidate-app"
+    "test": "npm run test -w backend && npm run test -w candidate-app",
+    "db:status": "./scripts/apply-sql.sh --status",
+    "db:migrate": "./scripts/apply-sql.sh",
+    "db:migrate:dry": "./scripts/apply-sql.sh --dry-run",
+    "db:baseline": "./scripts/apply-sql.sh --baseline"
   },
   "devDependencies": {
     "prettier": "^3.6.2",

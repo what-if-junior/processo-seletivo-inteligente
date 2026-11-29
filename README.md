@@ -85,6 +85,32 @@ Documentação:
 
 > Scripts em `database/` só rodam em volume vazio. Após mudar SQL: `docker compose down -v`.
 
+### Aplicar mudanças de schema em um banco existente
+
+`database/` é montado em `/docker-entrypoint-initdb.d`, mas o Postgres só executa
+esses arquivos quando o volume está **vazio**. Em um banco já existente, use o
+script de migração — ele mantém um ledger em `public.schema_migrations` e aplica
+apenas os arquivos pendentes, em ordem lexical:
+
+```bash
+npm run db:status      # mostra aplicados e pendentes
+npm run db:migrate:dry # lista o que seria aplicado
+npm run db:migrate     # aplica os pendentes
+```
+
+Cada arquivo roda em uma transação própria junto com o registro no ledger: ou o
+schema e o registro entram, ou nada. Se um arquivo falhar, o script para e
+informa qual quebrou — os anteriores permanecem aplicados.
+
+Os arquivos de seed (`02_`, `05_`, `07_`, `09_`, `11_`, `99_`) são pulados por
+padrão; use `--include-seeds` para incluí-los. Para aplicar um único arquivo:
+`./scripts/apply-sql.sh --file 26_w34_webhook_logs.sql`.
+
+> **Banco já populado sem ledger?** Na primeira execução todos os arquivos
+> aparecem como pendentes. Se o schema já está completo, rode
+> `npm run db:baseline` para marcá-los como aplicados **sem executá-los** — e
+> depois `npm run db:migrate` aplica só o que realmente falta.
+
 ## Desenvolvimento local (npm workspaces)
 
 Sem Docker, a partir da raiz do monorepo:
