@@ -1,3 +1,5 @@
+import { browserReachableApiUrl } from "./api-url";
+
 const TOKEN_KEY = "psi.candidate.access_token";
 
 /**
@@ -6,7 +8,10 @@ const TOKEN_KEY = "psi.candidate.access_token";
  * requests relativos para o próprio :3001.
  */
 function buildTimeApiUrl(): string {
-  return process.env.NEXT_PUBLIC_API_URL || "http://localhost:5005";
+  return (
+    browserReachableApiUrl(process.env.NEXT_PUBLIC_API_URL) ??
+    "http://localhost:5005"
+  );
 }
 
 let runtimeApiUrl: string | null = null;
@@ -16,6 +21,9 @@ let runtimeConfigPromise: Promise<string | null> | null = null;
  * Busca /api/config uma única vez. Esse endpoint lê `API_URL` em tempo de
  * request, então corrigir o `.env` + reiniciar o container basta — sem
  * rebuild da imagem (NEXT_PUBLIC_* é inlinada no build e não muda).
+ *
+ * Valores não alcançáveis pelo browser (ex.: `http://backend:5005`, nome de
+ * serviço do Docker) são descartados — senão o login falha com "Failed to fetch".
  */
 export function loadRuntimeApiUrl(): Promise<string | null> {
   if (typeof window === "undefined") return Promise.resolve(null);
@@ -25,7 +33,7 @@ export function loadRuntimeApiUrl(): Promise<string | null> {
   runtimeConfigPromise = fetch("/api/config", { cache: "no-store" })
     .then((res) => (res.ok ? res.json() : null))
     .then((data: { apiUrl?: string } | null) => {
-      const value = data?.apiUrl?.trim();
+      const value = browserReachableApiUrl(data?.apiUrl);
       if (value) runtimeApiUrl = value;
       return runtimeApiUrl;
     })
