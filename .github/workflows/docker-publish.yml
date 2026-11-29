@@ -1,4 +1,8 @@
-name: Build and Push Docker Images
+name: Build, Push and Deploy to Vultr
+
+# This branch is the single source of truth for production AND the only
+# publisher of the :latest images that the VPS pulls. See README.md
+# ("Deploy em produção") before changing anything here.
 
 on:
   push:
@@ -64,3 +68,191 @@ jobs:
           NEXT_PUBLIC_VAPID_PUBLIC_KEY=${{ vars.NEXT_PUBLIC_VAPID_PUBLIC_KEY }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Serialise deploys. cancel-in-progress MUST stay false: killing a run
+    # between `pull` and the health gate leaves containers half-recreated and
+    # the migration ledger inconsistent.
+    concurrency:
+      group: deploy-db-extra-schemas
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository (compose files, database/, scripts/)
+        uses: actions/checkout@v4
+
+      - name: Load SSH deploy key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+
+      # Only versioned files CI owns. tar extraction overwrites members and
+      # never deletes: .env, backups/ and the postgres volume are untouched.
+      - name: Sync compose files, migrations and scripts to the VPS
+        run: |
+          tar -czf - docker-compose.yaml docker-compose.prod.yaml database scripts \
+            | ssh -o StrictHostKeyChecking=accept-new ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
+                "cd '${{ secrets.VPS_APP_DIR }}' && tar -xzf -"
+
+      - name: Backup, migrate, health-gated recreate with rollback
+        run: |
+          ssh -o StrictHostKeyChecking=accept-new ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} bash -s << 'REMOTE'
+          set -euo pipefail
+
+          cd "${{ secrets.VPS_APP_DIR }}"
+
+          COMPOSE=(docker compose -p processo-seletivo-inteligente \
+            -f docker-compose.yaml -f docker-compose.prod.yaml)
+          SERVICES=(backend admin-web candidate-app)
+
+          # Reads a value from .env. Values are never echoed.
+          env_val() {
+            sed -n "s/^$1=//p" .env | tail -1 | tr -d '\r' \
+              | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"
+          }
+
+          echo "== 1/8 preflight: interpolation variables"
+          missing=()
+          for v in REGISTRY IMAGE_TAG BACKEND_PORT WEB_ORIGIN \
+                   NEXT_PUBLIC_API_URL BACKEND_SERVICE_URL; do
+            [ -n "$(env_val "$v")" ] || missing+=("$v")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "FATAL: missing or empty in .env: ${missing[*]}"
+            echo "       A missing WEB_ORIGIN/NEXT_PUBLIC_API_URL produces a container"
+            echo "       that starts and passes every health check while being broken"
+            echo "       in the browser. Fix .env before deploying."
+            exit 1
+          fi
+          REGISTRY=$(env_val REGISTRY)
+          IMAGE_TAG=$(env_val IMAGE_TAG)
+
+          echo "== 2/8 preflight: postgres is up (it is never touched by this script)"
+          "${COMPOSE[@]}" ps --status running --services | grep -qx postgres \
+            || { echo "FATAL: postgres is not running. This script never starts it."; exit 1; }
+          PGUSER=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_USER | tr -d '\r')
+          PGDB=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_DB | tr -d '\r')
+          [ -n "$PGUSER" ] && [ -n "$PGDB" ] \
+            || { echo "FATAL: could not read POSTGRES_USER/POSTGRES_DB from the container"; exit 1; }
+          "${COMPOSE[@]}" exec -T postgres pg_isready -U "$PGUSER" -d "$PGDB" >/dev/null \
+            || { echo "FATAL: postgres is not accepting connections"; exit 1; }
+
+          echo "== 3/8 recording current image ids for rollback"
+          declare -A OLD_ID
+          for svc in "${SERVICES[@]}"; do
+            OLD_ID[$svc]=$(docker image inspect -f '{{.Id}}' \
+              "${REGISTRY}-${svc}:${IMAGE_TAG}" 2>/dev/null || true)
+            [ -n "${OLD_ID[$svc]}" ] || echo "  (no local image for $svc yet)"
+          done
+
+          echo "== 4/8 pre-deploy backup"
+          mkdir -p backups
+          dump="backups/pre_deploy_$(date +%F_%H%M%S).dump"
+          "${COMPOSE[@]}" exec -T postgres pg_dump -Fc -U "$PGUSER" -d "$PGDB" > "$dump"
+          [ -s "$dump" ] || { echo "FATAL: backup $dump is empty"; exit 1; }
+          echo "  wrote $dump ($(du -h "$dump" | cut -f1))"
+          LC_ALL=C ls -1t backups/pre_deploy_*.dump | tail -n +8 | xargs -r rm --
+
+          echo "== 5/8 schema migrations"
+          # Reconcile the ledger shape: an older workflow created
+          # (filename, applied_at) while apply-sql.sh also writes (checksum).
+          # CREATE TABLE IF NOT EXISTS never upgrades, so add the column here.
+          "${COMPOSE[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q \
+            -U "$PGUSER" -d "$PGDB" \
+            -c "ALTER TABLE IF EXISTS public.schema_migrations
+                  ADD COLUMN IF NOT EXISTS checksum TEXT;"
+
+          ledger=$("${COMPOSE[@]}" exec -T postgres psql -tA -U "$PGUSER" -d "$PGDB" \
+            -c "SELECT count(*) FROM public.schema_migrations;" 2>/dev/null || echo 0)
+          tables=$("${COMPOSE[@]}" exec -T postgres psql -tA -U "$PGUSER" -d "$PGDB" \
+            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public';")
+          if [ "${ledger:-0}" -eq 0 ] && [ "${tables:-0}" -gt 0 ]; then
+            echo "FATAL: this database has $tables tables in schema 'public' but the"
+            echo "       migration ledger is empty. database/01_schemas.sql is NOT"
+            echo "       idempotent, so applying it onto live data would fail midway."
+            echo "       Baseline the ledger ONCE, then re-run this workflow:"
+            echo "         cd ${{ secrets.VPS_APP_DIR }}"
+            echo "         DATABASE_USER=$PGUSER DATABASE_NAME=$PGDB ./scripts/apply-sql.sh --baseline"
+            exit 1
+          fi
+
+          # apply-sql.sh runs its own `docker compose`, so point it at the same
+          # project and compose files as this script. Seeds are skipped by
+          # design; pass --include-seeds explicitly if you ever want them.
+          export COMPOSE_FILE="docker-compose.yaml:docker-compose.prod.yaml"
+          export COMPOSE_PROJECT_NAME="processo-seletivo-inteligente"
+          export DATABASE_USER="$PGUSER"
+          export DATABASE_NAME="$PGDB"
+          ./scripts/apply-sql.sh --status
+          ./scripts/apply-sql.sh
+
+          echo "== 6/8 pulling images"
+          "${COMPOSE[@]}" pull "${SERVICES[@]}"
+
+          echo "== 7/8 recreating with health gate"
+          wait_args=(--wait)
+          # --wait-timeout exists from Compose v2.20; without it a wedged
+          # container would hang this job forever instead of hitting the rollback.
+          if docker compose up --help 2>/dev/null | grep -q -- '--wait-timeout'; then
+            wait_args+=(--wait-timeout 180)
+          else
+            echo "  note: this Compose has no --wait-timeout; a hung service will block"
+          fi
+
+          failed=0
+          if ! "${COMPOSE[@]}" up -d --no-deps "${wait_args[@]}" \
+                 --force-recreate "${SERVICES[@]}"; then
+            echo "health gate FAILED: a service exited or never became healthy"
+            failed=1
+          else
+            # The gate above cannot see a frontend that is up but pointing at an
+            # unreachable API. /api/config reports the exact URL the browser will
+            # use: lib/api.ts prefers this runtime value over the one baked at
+            # build time, so a wrong build-arg alone does not break the browser.
+            for pair in admin-web:3000 candidate-app:3001; do
+              svc="${pair%%:*}"
+              port="${pair##*:}"
+              api_url=$("${COMPOSE[@]}" exec -T "$svc" node -e \
+                "fetch('http://127.0.0.1:${port}/api/config').then(r=>r.json()).then(d=>process.stdout.write(d.apiUrl||'')).catch(()=>process.stdout.write(''))" \
+                | tr -d '\r' || true)
+              case "$api_url" in
+                "")
+                  echo "post-gate FAILED: $svc reports an empty apiUrl"; failed=1 ;;
+                *localhost*|*127.0.0.1*|*backend:*)
+                  echo "post-gate FAILED: $svc reports apiUrl='$api_url', which no browser can reach"
+                  failed=1 ;;
+                *)
+                  echo "  $svc resolves apiUrl=$api_url" ;;
+              esac
+            done
+            if [ "$failed" -eq 1 ]; then
+              echo "  fix: set NEXT_PUBLIC_API_URL (and WEB_ORIGIN) in the VPS .env to the"
+              echo "       public URL, restart the containers, then redeploy."
+            fi
+          fi
+
+          if [ "$failed" -eq 1 ]; then
+            echo "== 8/8 rolling back to the previously running images"
+            for svc in "${SERVICES[@]}"; do
+              id="${OLD_ID[$svc]:-}"
+              if [ -n "$id" ]; then
+                docker tag "$id" "${REGISTRY}-${svc}:${IMAGE_TAG}" \
+                  || echo "  WARN: could not retag $svc ($id)"
+              else
+                echo "  WARN: no recorded image for $svc - cannot roll it back"
+              fi
+            done
+            "${COMPOSE[@]}" up -d --no-deps --force-recreate "${SERVICES[@]}" || true
+            "${COMPOSE[@]}" ps
+            exit 1
+          fi
+
+          # Prune ONLY after the gate passes: dangling-only, so the images the
+          # rollback path depends on survive until then.
+          docker image prune -f
+          "${COMPOSE[@]}" ps
+          REMOTE

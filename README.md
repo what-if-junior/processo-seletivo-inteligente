@@ -26,6 +26,49 @@ docker compose -f docker-compose.yaml -f docker-compose.prod.yaml pull
 docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d
 ```
 
+#### Deploy automático (GitHub Actions)
+
+O deploy de produção é feito por `.github/workflows/docker-publish.yml` **no
+branch `db/extra-schemas`**. Um push nesse branch constrói as três imagens,
+publica `:latest` no GHCR e então, via SSH, sincroniza `docker-compose.yaml`,
+`docker-compose.prod.yaml`, `database/` e `scripts/` para o VPS, faz backup,
+aplica as migrações pendentes e recria os containers com health gate.
+
+Regras que esse fluxo garante — não as quebre:
+
+- **Um único publicador de `:latest`.** Os workflows do branch `main` estão
+  aposentados (`workflow_dispatch` apenas). Publicar `:latest` a partir do
+  `main` já sobrescreveu as imagens boas de produção uma vez.
+- **O Postgres nunca é recriado pelo deploy.** O script só toca em `backend`,
+  `admin-web` e `candidate-app` (`--no-deps`), nunca roda `down`, e muito menos
+  `down -v`.
+- **Migrações são aditivas.** Mudança de schema = um novo arquivo
+  `database/NN_*.sql` (número ainda não usado). O ledger aplica apenas o que
+  falta, cada arquivo em transação própria, depois de um `pg_dump`.
+- **Falha faz rollback.** As imagens em execução são registradas antes do
+  `pull`; se o health gate falhar, elas voltam para `:latest` e os containers
+  são recriados. O `docker image prune` só roda depois do gate passar.
+- **`:latest` é mutável.** Não existe tag imutável para voltar, então o rollback
+  manual é re-executar o workflow (`workflow_dispatch`) no último commit bom de
+  `db/extra-schemas`, que reconstrói `:latest`.
+
+Se o deploy abortar dizendo que o ledger está vazio mas o banco tem tabelas,
+rode **uma vez** o baseline descrito em
+[Aplicar mudanças de schema](#aplicar-mudanças-de-schema-em-um-banco-existente).
+
+#### Variáveis obrigatórias no `.env` do servidor
+
+Além das `DATABASE_*`, o `docker-compose.yaml` interpola exatamente estas
+(sete) variáveis; qualquer uma vazia quebra o deploy:
+
+`REGISTRY`, `IMAGE_TAG`, `BACKEND_PORT`, `BACKEND_SERVICE_URL`,
+`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `WEB_ORIGIN`.
+
+O deploy faz preflight dessas chaves (exceto a VAPID, cujo push é *fail-closed*)
+e aborta antes de puxar imagens se alguma estiver vazia — porque
+`WEB_ORIGIN`/`NEXT_PUBLIC_API_URL` vazias geram um container que **sobe, passa
+no healthcheck e está quebrado no navegador**.
+
 ### Build local (compilar a partir do Dockerfile)
 
 O `docker-compose.yaml` possui seções `build:` apontando para o `Dockerfile`
@@ -83,7 +126,10 @@ Documentação:
 - [docs/architecture.md](docs/architecture.md) — arquitetura, API, Docker, verificação e requisitos
 - [docs/er-model.md](docs/er-model.md) — diagrama ER e mapeamento SQL ↔ entities
 
-> Scripts em `database/` só rodam em volume vazio. Após mudar SQL: `docker compose down -v`.
+> Scripts em `database/` só rodam em volume **vazio** — por isso o deploy não
+> depende deles. Mudança de schema vai para um novo `database/NN_*.sql` e é
+> aplicada pelo ledger (abaixo). **Nunca** rode `docker compose down -v`: isso
+> apaga o volume `postgres-data`, ou seja, o banco inteiro.
 
 ### Aplicar mudanças de schema em um banco existente
 
