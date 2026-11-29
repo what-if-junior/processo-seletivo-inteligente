@@ -49,6 +49,18 @@ export class AssistantController {
     return this.assistantService.listIngestoes();
   }
 
+  @Get('status')
+  @Roles('gestor')
+  @ApiBearerAuth()
+  @ApiUnauthorizedResponse({ description: 'JWT ausente ou inválido' })
+  @ApiOperation({
+    summary:
+      'Diagnóstico dos webhooks n8n (config + última chamada registrada)',
+  })
+  status() {
+    return this.assistantService.status();
+  }
+
   @Post('ingestoes/flush')
   @Roles('gestor')
   @ApiBearerAuth()

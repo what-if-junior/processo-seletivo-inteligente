@@ -12,6 +12,9 @@ import {
 import { AssistantService } from './assistant.service';
 import { AssistantInteracao } from './entities/assistant-interacao.entity';
 import { AssistantIngestao } from './entities/assistant-ingestao.entity';
+import { AssistantWebhookLog } from './entities/assistant-webhook-log.entity';
+import { N8nWebhookClient } from './n8n-webhook.client';
+import { N8nConfigCheckService } from './n8n-config-check.service';
 import { Edital } from '../editais/entities/edital.entity';
 import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
@@ -54,6 +57,7 @@ describe('AssistantService', () => {
     orderBy: jest.fn().mockReturnThis(),
     addOrderBy: jest.fn().mockReturnThis(),
     getOne: jest.fn(),
+    getMany: jest.fn(),
   };
 
   const editalArquivoRepo = {
@@ -80,6 +84,12 @@ describe('AssistantService', () => {
     getPublic: jest.fn(),
   };
 
+  const webhookLogRepo = {
+    create: jest.fn((x) => x),
+    save: jest.fn(async (x) => ({ id: 1, ...x })),
+    createQueryBuilder: jest.fn(),
+  };
+
   const fullEdital = {
     id: 10,
     numero_ano: '001/2026',
@@ -102,15 +112,30 @@ describe('AssistantService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AssistantService,
-        { provide: getRepositoryToken(AssistantInteracao), useValue: interacaoRepo },
-        { provide: getRepositoryToken(AssistantIngestao), useValue: ingestaoRepo },
+        {
+          provide: getRepositoryToken(AssistantInteracao),
+          useValue: interacaoRepo,
+        },
+        {
+          provide: getRepositoryToken(AssistantIngestao),
+          useValue: ingestaoRepo,
+        },
         { provide: getRepositoryToken(Edital), useValue: editalRepo },
-        { provide: getRepositoryToken(EditalArquivo), useValue: editalArquivoRepo },
+        {
+          provide: getRepositoryToken(EditalArquivo),
+          useValue: editalArquivoRepo,
+        },
         { provide: getRepositoryToken(Candidatura), useValue: candidaturaRepo },
         { provide: getRepositoryToken(User), useValue: userRepo },
         { provide: JwtService, useValue: jwtService },
         { provide: ConfigService, useValue: configService },
         { provide: HubService, useValue: hubService },
+        {
+          provide: getRepositoryToken(AssistantWebhookLog),
+          useValue: webhookLogRepo,
+        },
+        N8nWebhookClient,
+        N8nConfigCheckService,
       ],
     }).compile();
 
@@ -126,10 +151,11 @@ describe('AssistantService', () => {
     const url = 'http://n8n.local';
     configService.get.mockImplementation((key: string) => {
       const map: Record<string, string | null> = {
-        N8N_BASE_URL: url,
-        N8N_CHAT_URL: '/webhook/chat',
+        N8N_CHAT_URL: `${url}/webhook/chat`,
         N8N_USER: 'n8n-user',
         N8N_PASSWORD: 'n8n-pass',
+        // Contrato legado (depreciado) — ainda usa base + path.
+        N8N_BASE_URL: url,
         N8N_INGEST_URL: '/webhook/ingest',
         N8N_KB_INGEST_URL: null,
       };
@@ -391,9 +417,18 @@ describe('AssistantService', () => {
       );
       const savedItem = (ingestaoRepo.save as jest.Mock).mock.calls[0][0];
       expect(savedItem.enviado_em).toBeInstanceOf(Date);
-      expect(result).toEqual({ enviados: 1, erros: 0, detalhes: [
-        expect.objectContaining({ id: 1, id_edital: 10, operacao: 'insert', status: 'enviado' }),
-      ] });
+      expect(result).toEqual({
+        enviados: 1,
+        erros: 0,
+        detalhes: [
+          expect.objectContaining({
+            id: 1,
+            id_edital: 10,
+            operacao: 'insert',
+            status: 'enviado',
+          }),
+        ],
+      });
     });
 
     it('#11 delete sends only id', async () => {
@@ -425,9 +460,17 @@ describe('AssistantService', () => {
           erro: 'N8N_INGEST_URL não configurado',
         }),
       );
-      expect(result).toEqual({ enviados: 0, erros: 1, detalhes: [
-        expect.objectContaining({ id: 3, status: 'erro', erro: 'N8N_INGEST_URL não configurado' }),
-      ] });
+      expect(result).toEqual({
+        enviados: 0,
+        erros: 1,
+        detalhes: [
+          expect.objectContaining({
+            id: 3,
+            status: 'erro',
+            erro: 'N8N_INGEST_URL não configurado',
+          }),
+        ],
+      });
     });
 
     it('#13 edital missing marks item erro', async () => {
@@ -441,11 +484,23 @@ describe('AssistantService', () => {
       const result = await service.flushIngestoes();
 
       expect(ingestaoRepo.save).toHaveBeenCalledWith(
-        expect.objectContaining({ id: 4, status: 'erro', erro: 'Edital não encontrado' }),
+        expect.objectContaining({
+          id: 4,
+          status: 'erro',
+          erro: 'Edital não encontrado',
+        }),
       );
-      expect(result).toEqual({ enviados: 0, erros: 1, detalhes: [
-        expect.objectContaining({ id: 4, status: 'erro', erro: 'Edital não encontrado' }),
-      ] });
+      expect(result).toEqual({
+        enviados: 0,
+        erros: 1,
+        detalhes: [
+          expect.objectContaining({
+            id: 4,
+            status: 'erro',
+            erro: 'Edital não encontrado',
+          }),
+        ],
+      });
     });
 
     it('#14 empty queue returns zeros without fetching', async () => {
@@ -473,7 +528,7 @@ describe('AssistantService', () => {
       });
     }
 
-    it('#16 sends vigente PDF as multipart for insert', async () => {
+    it('#16 sends metadata JSON plus one multipart per PDF', async () => {
       mockKbIngestConfig();
       ingestaoRepo.find.mockResolvedValue([
         {
@@ -485,29 +540,62 @@ describe('AssistantService', () => {
         },
       ]);
       editalRepo.findOne.mockResolvedValue(fullEdital);
-      editalArquivoQb.getOne.mockResolvedValue({
-        id: 99,
-        arquivo: Buffer.from('%PDF-1.4 fake'),
-      });
+      editalArquivoQb.getMany.mockResolvedValue([
+        {
+          id: 99,
+          arquivo: Buffer.from('%PDF-1.4 original'),
+          criado_em: new Date('2026-01-10T00:00:00.000Z'),
+        },
+        {
+          id: 120,
+          arquivo: Buffer.from('%PDF-1.4 retificacao'),
+          criado_em: new Date('2026-05-15T00:00:00.000Z'),
+        },
+      ]);
       fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
 
       const result = await service.flushIngestoes();
 
-      expect(fetchSpy).toHaveBeenCalledWith(
-        'http://n8n.local/webhook/kb-ingest',
-        expect.objectContaining({ method: 'POST' }),
-      );
-      const init = fetchSpy.mock.calls[0][1];
-      expect(init.body).toBeInstanceOf(FormData);
-      expect(init.headers).toEqual({
+      // 1 documento de metadados + 2 PDFs do histórico.
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(result.enviados).toBe(1);
+      expect(result.erros).toBe(0);
+
+      // Primeira chamada: JSON de metadados com o source_id base.
+      const metaInit = fetchSpy.mock.calls[0][1];
+      expect(metaInit.headers).toEqual({
+        'Content-Type': 'application/json',
         Authorization:
           'Basic ' + Buffer.from('n8n-user:n8n-pass').toString('base64'),
       });
-      expect(result.enviados).toBe(1);
-      expect(result.erros).toBe(0);
+      expect(JSON.parse(metaInit.body)).toEqual(
+        expect.objectContaining({
+          source_id: 'edital-001-2026',
+          title: '001/2026',
+        }),
+      );
+
+      // Demais chamadas: multipart, um por PDF, com source_id por arquivo.
+      for (const call of fetchSpy.mock.calls.slice(1)) {
+        expect(call[1].body).toBeInstanceOf(FormData);
+        expect(call[1].headers).toEqual({
+          Authorization:
+            'Basic ' + Buffer.from('n8n-user:n8n-pass').toString('base64'),
+        });
+      }
+      const pdf1 = fetchSpy.mock.calls[1][1].body as FormData;
+      expect(pdf1.get('source_id')).toBe('edital-001-2026#pdf-99');
+      expect(pdf1.get('pdf_id')).toBe('99');
+      expect(pdf1.get('pdf_created_at')).toBe('2026-01-10T00:00:00.000Z');
+      expect(pdf1.get('vigente')).toBe('false');
+
+      const pdf2 = fetchSpy.mock.calls[2][1].body as FormData;
+      expect(pdf2.get('source_id')).toBe('edital-001-2026#pdf-120');
+      expect(pdf2.get('pdf_created_at')).toBe('2026-05-15T00:00:00.000Z');
+      expect(pdf2.get('vigente')).toBe('true');
     });
 
-    it('#16b falls back to JSON metadata when no vigente PDF', async () => {
+    it('#16b sends only metadata JSON when the edital has no PDF', async () => {
       mockKbIngestConfig();
       ingestaoRepo.find.mockResolvedValue([
         {
@@ -519,11 +607,12 @@ describe('AssistantService', () => {
         },
       ]);
       editalRepo.findOne.mockResolvedValue(fullEdital);
-      editalArquivoQb.getOne.mockResolvedValue(null);
+      editalArquivoQb.getMany.mockResolvedValue([]);
       fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
 
       const result = await service.flushIngestoes();
 
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
       const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
       expect(body).toEqual({
         source_id: 'edital-001-2026',
@@ -544,7 +633,43 @@ describe('AssistantService', () => {
       expect(result.erros).toBe(0);
     });
 
-    it('#17 delete removes vectors directly from Postgres by source_id', async () => {
+    it('#16c marks erro naming the PDF that failed', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 1,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalArquivoQb.getMany.mockResolvedValue([
+        {
+          id: 99,
+          arquivo: Buffer.from('%PDF-1.4 original'),
+          criado_em: new Date('2026-01-10T00:00:00.000Z'),
+        },
+      ]);
+      fetchSpy
+        .mockResolvedValueOnce(makeOkResponse({ ok: true }))
+        .mockResolvedValueOnce(makeOkResponse({ error: 'boom' }, 500));
+
+      const result = await service.flushIngestoes();
+
+      expect(result.enviados).toBe(0);
+      expect(result.erros).toBe(1);
+      expect(ingestaoRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 1,
+          status: 'erro',
+          erro: 'pdf 99: HTTP 500',
+        }),
+      );
+    });
+
+    it('#17 delete removes metadata and every PDF source_id', async () => {
       mockKbIngestConfig();
       ingestaoRepo.find.mockResolvedValue([
         {
@@ -560,7 +685,7 @@ describe('AssistantService', () => {
       const result = await service.flushIngestoes();
 
       expect(ingestaoRepo.query).toHaveBeenCalledWith(
-        `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+        expect.stringContaining(`metadata->>'source_id' LIKE $1 || '#pdf-%'`),
         ['edital-001-2026'],
       );
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -585,7 +710,7 @@ describe('AssistantService', () => {
       await service.flushIngestoes();
 
       expect(ingestaoRepo.query).toHaveBeenCalledWith(
-        `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+        expect.stringContaining(`metadata->>'source_id' = $1`),
         ['edital-001-2026'],
       );
     });
@@ -637,6 +762,92 @@ describe('AssistantService', () => {
         order: { id: 'DESC' },
         take: 200,
       });
+    });
+  });
+
+  describe('status', () => {
+    function mockStatusConfig() {
+      configService.get.mockImplementation((key: string) => {
+        const map: Record<string, string | null> = {
+          N8N_CHAT_URL: 'https://n8n.example.com/webhook/chat',
+          N8N_KB_INGEST_URL: 'https://n8n.example.com/webhook/kb-ingest',
+          N8N_EMAIL_ENDPOINT: null,
+          N8N_PPI_ANALYSIS_URL: 'not-a-url',
+          N8N_USER: 'n8n-user',
+          N8N_PASSWORD: 'n8n-pass',
+        };
+        return map[key] ?? null;
+      });
+    }
+
+    function mockLogQueryBuilder(rows: unknown[]) {
+      const qb = {
+        distinctOn: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        addOrderBy: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue(rows),
+      };
+      webhookLogRepo.createQueryBuilder.mockReturnValue(qb);
+      return qb;
+    }
+
+    it('#20 reports config, host and last call per webhook', async () => {
+      mockStatusConfig();
+      mockLogQueryBuilder([
+        {
+          webhook: 'chat',
+          ok: true,
+          http_code: 200,
+          duracao_ms: 120,
+          erro: null,
+          criado_em: new Date('2026-11-28T10:00:00.000Z'),
+        },
+      ]);
+
+      const result = await service.status();
+
+      expect(result.credenciais).toBe(true);
+      expect(result.avisos).toEqual([
+        'N8N_PPI_ANALYSIS_URL inválido: não é uma URL absoluta (use https://host/webhook/...)',
+      ]);
+
+      const chat = result.webhooks.find((w) => w.envVar === 'N8N_CHAT_URL');
+      expect(chat).toEqual(
+        expect.objectContaining({
+          configurado: true,
+          valida: true,
+          host: 'n8n.example.com',
+          ultima_chamada: expect.objectContaining({ ok: true, http_code: 200 }),
+        }),
+      );
+
+      const email = result.webhooks.find(
+        (w) => w.envVar === 'N8N_EMAIL_ENDPOINT',
+      );
+      expect(email).toEqual(
+        expect.objectContaining({
+          configurado: false,
+          host: null,
+          ultima_chamada: null,
+        }),
+      );
+    });
+
+    it('#20b flags missing credentials', async () => {
+      configService.get.mockImplementation((key: string) =>
+        key === 'N8N_CHAT_URL' ? 'https://n8n.example.com/webhook/chat' : null,
+      );
+      mockLogQueryBuilder([]);
+
+      const result = await service.status();
+
+      expect(result.credenciais).toBe(false);
+      expect(result.avisos).toEqual(
+        expect.arrayContaining([
+          'N8N_KB_INGEST_URL não configurado',
+          'N8N_USER/N8N_PASSWORD ausentes (Basic Auth desativado)',
+        ]),
+      );
     });
   });
 });

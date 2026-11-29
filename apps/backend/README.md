@@ -44,14 +44,14 @@ O backend lê as seguintes variáveis (todas já presentes em `.env.sample`):
 | `JWT_SECRET_TO_SIGN` | segredo para assinar o JWT |
 | `SECRET_OR_KEY` | segredo para validar o JWT (deve ser igual ao de assinatura) |
 | `WEB_ORIGIN` | origens CORS permitidas (separadas por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
-| `N8N_BASE_URL` | URL base da instância n8n, sem a rota do webhook |
-| `N8N_CHAT_URL` | caminho do webhook de chat (ex.: `/webhook/chat`) |
-| `N8N_INGEST_URL` | caminho do webhook de ingestão RAG legado (ex.: `/webhook/ingest`) |
-| `N8N_KB_INGEST_URL` | webhook kb-ingest (RAG) com contrato `{ source_id, title, source_url, data }`; quando definido, substitui o contrato legado |
-| `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n |
+| `N8N_CHAT_URL` | URL **absoluta** do webhook de chat (ex.: `https://n8n.exemplo.com/webhook/chat`) |
+| `N8N_KB_INGEST_URL` | URL **absoluta** do webhook kb-ingest (RAG), contrato `{ source_id, title, source_url, data }` + multipart por PDF |
+| `N8N_BASE_URL` | **depreciado** — só usado pelo contrato legado de ingestão |
+| `N8N_INGEST_URL` | **depreciado** — caminho do webhook de ingestão legado (ex.: `/webhook/ingest`) |
+| `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n (compartilhado) |
 | `N8N_PASSWORD` | senha Basic Auth; mantenha apenas no `.env` |
-| `N8N_EMAIL_ENDPOINT` | webhook de entrega de e-mail, independente do assistente (W31) |
-| `N8N_PPI_ANALYSIS_URL` | URL completa do webhook n8n de análise PPI (heteroidentificação); reutiliza `N8N_USER`/`N8N_PASSWORD` para Basic Auth |
+| `N8N_EMAIL_ENDPOINT` | URL absoluta do webhook de entrega de e-mail, independente do assistente (W31) |
+| `N8N_PPI_ANALYSIS_URL` | URL absoluta do webhook n8n de análise PPI (heteroidentificação); reutiliza `N8N_USER`/`N8N_PASSWORD` |
 
 ## Desenvolvimento local (npm workspaces)
 
@@ -84,10 +84,42 @@ Requer Postgres acessível com as variáveis de `.env`
 ## Assistente e contrato n8n (W34)
 
 O backend chama os webhooks n8n de forma server-to-server e autentica com
-Basic Auth (`N8N_USER` / `N8N_PASSWORD`). Configure `N8N_BASE_URL` como a origem
-da instância, sem barra final, e `N8N_CHAT_URL` / `N8N_INGEST_URL` como
-caminhos relativos, sem repetir a origem. Não grave credenciais reais no
-repositório.
+Basic Auth (`N8N_USER` / `N8N_PASSWORD`, compartilhado por todos os webhooks).
+Cada webhook é configurado com uma **URL absoluta** — não há concatenação com
+uma base. Não grave credenciais reais no repositório.
+
+### Como alterar o path do webhook de chat
+
+1. No n8n, abra o workflow do assistente e selecione o nó **Webhook**.
+2. Copie a **Production URL** (ex.: `https://n8n.exemplo.com/webhook/chat`).
+3. Cole em `N8N_CHAT_URL`. Se o path atual for um UUID
+   (`/webhook/4091fa09-.../chat`), renomeie o campo **Path** do nó para `chat`
+   e atualize o `.env` — a URL fica legível e estável entre reimportações.
+4. Reinicie o backend: `docker compose up -d --build backend`.
+
+### Timeouts e log de chamadas
+
+Todas as chamadas passam por `N8nWebhookClient`, que aplica
+`AbortSignal.timeout` e registra cada tentativa em `AssistantWebhookLogs`:
+
+| Webhook | Timeout |
+| --- | --- |
+| `chat` | 30s |
+| `kb-ingest` | 120s por PDF |
+| `ingest-legado` | 30s |
+| `email` | 30s |
+
+Um n8n travado não bloqueia a thread: a chamada falha com
+`timeout após <N>ms` e o item da fila registra o erro. A escrita do log é
+best-effort — falha de banco nunca quebra a chamada.
+
+### Diagnóstico
+
+`GET /assistant/status` (JWT de gestor) retorna, por webhook: se está
+configurado, se a URL é válida, o host (sem path nem credenciais) e a última
+chamada registrada (`ok`, `http_code`, `duracao_ms`, `erro`, `criado_em`).
+Não faz chamadas de rede. No boot, `N8nConfigCheckService` loga um aviso único
+listando variáveis ausentes ou inválidas — nunca impede a aplicação de subir.
 
 ### Chat
 
@@ -157,7 +189,10 @@ rede marcam erro. Além do endpoint manual, um flush automático roda a cada
 Há dois contratos de envio, escolhidos por configuração:
 
 **kb-ingest (preferencial)** — quando `N8N_KB_INGEST_URL` está definido, cada
-item é enviado como um objeto único no formato do webhook kb-ingest:
+item da fila gera **N+1 requisições** ao webhook: um documento de metadados
+(JSON) e um multipart por PDF do histórico do edital.
+
+Documento de metadados (`Content-Type: application/json`):
 
 ```json
 {
@@ -177,15 +212,42 @@ item é enviado como um objeto único no formato do webhook kb-ingest:
 }
 ```
 
-`source_id` é derivado do `numero_ano` (`edital-<numero_ano normalizado>`) e
-armazenado na fila no momento do enfileiramento. Reenviar o mesmo `source_id`
-substitui os vetores antigos (dedup/re-index). Para `delete`, o backend remove
-os vetores diretamente do Postgres (`psi_knowledge_base`) pelo `source_id` —
-não há chamada HTTP.
+Um multipart por PDF (`multipart/form-data`), do mais antigo ao mais recente:
 
-**legado (fallback)** — sem `N8N_KB_INGEST_URL`, o backend envia a lista
+| Campo | Conteúdo |
+| --- | --- |
+| `source_id` | `edital-<numero_ano>#pdf-<arquivoId>` |
+| `title` | `numero_ano` do edital |
+| `source_url` | link oficial (omitido quando ausente) |
+| `pdf_id` | `EditalArquivos.id` |
+| `pdf_created_at` | data de upload em ISO 8601 |
+| `vigente` | `"true"` no PDF mais recente, `"false"` nas versões antigas |
+| `file` | binário do PDF |
+
+`source_id` base é derivado do `numero_ano` (`edital-<numero_ano normalizado>`)
+e armazenado na fila no momento do enfileiramento. Cada PDF recebe o sufixo
+`#pdf-<arquivoId>`, então todas as versões (edital original + retificações)
+coexistem no índice e podem ser filtradas por `pdf_created_at` — útil para
+responder perguntas relativas a uma fase do cronograma. Reenviar o mesmo
+`source_id` substitui os vetores antigos (dedup/re-index no n8n).
+
+Para `delete`, o backend remove os vetores diretamente do Postgres
+(`psi_knowledge_base`) pelo `source_id` base **e** por todos os
+`<source_id>#pdf-%` — não há chamada HTTP.
+
+O item da fila só é marcado `enviado` quando **todas** as requisições retornam
+2xx; caso contrário `erro` lista quais documentos falharam (ex.:
+`pdf 120: HTTP 500`).
+
+> **Limite de payload.** O backend aceita PDFs de até 15 MB. O webhook do n8n
+> tem limite padrão de 16 MB, que o overhead do multipart pode estourar —
+> configure `N8N_PAYLOAD_SIZE_MAX=32` na instância n8n. Workflow de referência
+> em `n8n/examples/kb-ingest.workflow.json`.
+
+**legado (depreciado)** — sem `N8N_KB_INGEST_URL`, o backend envia a lista
 `[{ id, ... }]` para `N8N_BASE_URL + N8N_INGEST_URL`, com `delete` como
-`[{ "id": 123 }]`.
+`[{ "id": 123 }]`. Esse caminho loga um aviso de depreciação; migre para
+`N8N_KB_INGEST_URL`.
 
 Os endpoints de gestão `GET /assistant/auditoria` e
 `GET /assistant/ingestoes` exigem JWT de gestor e retornam até 200 registros

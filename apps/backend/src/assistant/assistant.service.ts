@@ -18,6 +18,9 @@ import {
 } from '@repo/types';
 import { AssistantInteracao } from './entities/assistant-interacao.entity';
 import { AssistantIngestao } from './entities/assistant-ingestao.entity';
+import { AssistantWebhookLog } from './entities/assistant-webhook-log.entity';
+import { N8nWebhookClient } from './n8n-webhook.client';
+import { N8nConfigCheckService } from './n8n-config-check.service';
 import { ChatDto } from './dto/chat.dto';
 import { FeedbackDto } from './dto/feedback.dto';
 import { Edital } from '../editais/entities/edital.entity';
@@ -59,6 +62,17 @@ export function editalSourceId(numeroAno: string): string {
   );
 }
 
+/**
+ * source_id de um PDF específico do histórico do edital.
+ *
+ * O documento de metadados usa o `source_id` base (`edital-001-2026`); cada PDF
+ * recebe o sufixo `#pdf-<arquivoId>` para que versões antigas (ex.: retificação)
+ * coexistam no índice e possam ser filtradas por `pdf_created_at`.
+ */
+export function editalPdfSourceId(sourceId: string, arquivoId: number): string {
+  return `${sourceId}#pdf-${arquivoId}`;
+}
+
 /** Payload decodificado do JWT do candidato. */
 type JwtPayload = { sub: number | string; email?: string };
 
@@ -94,6 +108,40 @@ export interface FlushIngestoesResult {
   }>;
 }
 
+/** Mapeia a variável de ambiente para a chave usada em AssistantWebhookLogs. */
+const WEBHOOK_LOG_KEY: Record<string, string> = {
+  N8N_CHAT_URL: 'chat',
+  N8N_KB_INGEST_URL: 'kb-ingest',
+  N8N_EMAIL_ENDPOINT: 'email',
+  N8N_PPI_ANALYSIS_URL: 'ppi',
+};
+
+/** Última chamada registrada para um webhook. */
+export interface AssistantWebhookUltimaChamada {
+  ok: boolean;
+  http_code: number | null;
+  duracao_ms: number | null;
+  erro: string | null;
+  criado_em: Date;
+}
+
+/** Estado de um webhook no diagnóstico. */
+export interface AssistantWebhookStatus {
+  envVar: string;
+  configurado: boolean;
+  valida: boolean;
+  problema: string | null;
+  host: string | null;
+  ultima_chamada: AssistantWebhookUltimaChamada | null;
+}
+
+/** Resposta de GET /assistant/status. */
+export interface AssistantStatus {
+  credenciais: boolean;
+  avisos: string[];
+  webhooks: AssistantWebhookStatus[];
+}
+
 /**
  * Serviço central do assistente W34 (REQ-7.x).
  *
@@ -124,6 +172,10 @@ export class AssistantService {
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
     private readonly hubService: HubService,
+    private readonly n8nClient: N8nWebhookClient,
+    private readonly configCheck: N8nConfigCheckService,
+    @InjectRepository(AssistantWebhookLog)
+    private readonly webhookLogRepo: Repository<AssistantWebhookLog>,
   ) {}
 
   /**
@@ -281,17 +333,15 @@ export class AssistantService {
     const kbIngestUrl = this.configService
       .get<string>('N8N_KB_INGEST_URL')
       ?.trim();
-    const baseUrl = this.configService.get<string>('N8N_BASE_URL');
-    const ingestUrl = this.configService.get<string>('N8N_INGEST_URL');
-    const n8nUser = this.configService.get<string>('N8N_USER');
-    const n8nPass = this.configService.get<string>('N8N_PASSWORD');
+    const baseUrl = this.configService.get<string>('N8N_BASE_URL')?.trim();
+    const ingestUrl = this.configService.get<string>('N8N_INGEST_URL')?.trim();
 
     const useKbIngest = !!kbIngestUrl;
 
     // Sem configuração do n8n → marca tudo como erro e encerra.
     const configured = useKbIngest
-      ? !!n8nUser && !!n8nPass
-      : !!baseUrl && !!ingestUrl && !!n8nUser && !!n8nPass;
+      ? this.n8nClient.hasCredentials()
+      : !!baseUrl && !!ingestUrl && this.n8nClient.hasCredentials();
     if (!configured) {
       const detalhes: FlushIngestoesResult['detalhes'] = [];
       for (const item of pendentes) {
@@ -311,8 +361,6 @@ export class AssistantService {
       return { enviados: 0, erros: pendentes.length, detalhes };
     }
 
-    const auth =
-      'Basic ' + Buffer.from(`${n8nUser}:${n8nPass}`).toString('base64');
     let enviados = 0;
     let erros = 0;
     const detalhes: FlushIngestoesResult['detalhes'] = [];
@@ -322,7 +370,6 @@ export class AssistantService {
         await this.flushKbIngestItem(
           item,
           kbIngestUrl as string,
-          auth,
           (ok, erro) => {
             if (ok) enviados++;
             else erros++;
@@ -338,7 +385,11 @@ export class AssistantService {
         continue;
       }
 
-      // ── Modo legado ─────────────────────────────────────────────────────
+      // ── Modo legado (depreciado) ────────────────────────────────────────
+      // Mantido apenas como fallback: N8N_KB_INGEST_URL é o contrato atual.
+      this.logger.warn(
+        '[assistant] N8N_INGEST_URL (contrato legado) em uso — migre para N8N_KB_INGEST_URL',
+      );
       const legacyUrl = (baseUrl ?? '') + (ingestUrl ?? '');
       let payload: object[];
       if (item.operacao === 'delete') {
@@ -377,29 +428,21 @@ export class AssistantService {
         ];
       }
 
-      try {
-        const res = await globalThis.fetch(legacyUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: auth,
-          },
-          body: JSON.stringify(payload),
-        });
+      const result = await this.n8nClient.call({
+        webhook: 'ingest-legado',
+        url: legacyUrl,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
 
-        if (res.ok) {
-          item.status = 'enviado';
-          item.enviado_em = new Date();
-          item.erro = null;
-          enviados++;
-        } else {
-          item.status = 'erro';
-          item.erro = 'HTTP ' + res.status;
-          erros++;
-        }
-      } catch (err) {
+      if (result.ok) {
+        item.status = 'enviado';
+        item.enviado_em = new Date();
+        item.erro = null;
+        enviados++;
+      } else {
         item.status = 'erro';
-        item.erro = err instanceof Error ? err.message : String(err);
+        item.erro = result.erro ?? 'erro desconhecido';
         erros++;
       }
 
@@ -421,15 +464,17 @@ export class AssistantService {
    *
    * - `delete`: remove os vetores diretamente do Postgres pelo `source_id`
    *   (o edital pode já ter sido apagado, então o `source_id` é resolvido a
-   *   partir da fila ou, em último caso, do `numero_ano` do edital).
-   * - `insert`/`update`: envia o PDF vigente do edital como multipart
-   *   (`source_id`, `title`, `source_url`, `file`) para o webhook kb-ingest.
-   *   Sem PDF vigente, cai para o payload JSON de metadados (`data`).
+   *   partir da fila ou, em último caso, do `numero_ano` do edital). Remove
+   *   também os vetores de cada PDF (`<source_id>#pdf-<arquivoId>`).
+   * - `insert`/`update`: envia **um documento de metadados** (JSON) e **um
+   *   multipart por PDF do histórico** do edital. Cada PDF recebe
+   *   `source_id = <base>#pdf-<arquivoId>` e os campos `pdf_id`,
+   *   `pdf_created_at` e `vigente`, permitindo filtrar o índice por data de
+   *   publicação (ex.: fases do cronograma).
    */
   private async flushKbIngestItem(
     item: AssistantIngestao,
     kbIngestUrl: string,
-    auth: string,
     onDone: (ok: boolean, erro?: string) => void,
   ): Promise<void> {
     if (item.operacao === 'delete') {
@@ -443,8 +488,11 @@ export class AssistantService {
       }
 
       try {
+        // Remove o documento de metadados e todos os PDFs do histórico.
         await this.ingestaoRepo.query(
-          `DELETE FROM public.psi_knowledge_base WHERE metadata->>'source_id' = $1`,
+          `DELETE FROM public.psi_knowledge_base
+            WHERE metadata->>'source_id' = $1
+               OR metadata->>'source_id' LIKE $1 || '#pdf-%'`,
           [sourceId],
         );
         item.status = 'enviado';
@@ -477,76 +525,135 @@ export class AssistantService {
       edital.link_oficial ??
       (edital.termos_modo === 'URL' ? edital.termos_valor : null);
 
-    // PDF vigente (último inserido) → envia como multipart para indexar o
-    // conteúdo real do edital. Sem PDF, cai para metadados JSON.
-    const vigente = await this.editalArquivoRepo
+    // Histórico completo de PDFs (mais antigo primeiro) → cada versão é
+    // indexada separadamente e identificada pela data de upload.
+    const arquivos = await this.editalArquivoRepo
       .createQueryBuilder('a')
       .addSelect('a.arquivo')
       .where('a.id_edital = :id', { id: edital.id })
-      .orderBy('a.criado_em', 'DESC')
-      .addOrderBy('a.id', 'DESC')
-      .getOne();
+      .orderBy('a.criado_em', 'ASC')
+      .addOrderBy('a.id', 'ASC')
+      .getMany();
 
-    try {
-      let res: Response;
-      if (vigente?.arquivo) {
-        const form = new FormData();
-        form.append('source_id', sourceId);
-        form.append('title', edital.numero_ano);
-        if (sourceUrl) form.append('source_url', sourceUrl);
-        form.append(
-          'file',
-          new Blob([vigente.arquivo], { type: 'application/pdf' }),
-          `${sourceId}.pdf`,
-        );
-        res = await globalThis.fetch(kbIngestUrl, {
-          method: 'POST',
-          headers: { Authorization: auth },
-          body: form,
-        });
-      } else {
-        res = await globalThis.fetch(kbIngestUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: auth,
-          },
-          body: JSON.stringify({
-            source_id: sourceId,
-            title: edital.numero_ano,
-            source_url: sourceUrl,
-            data: {
-              id: edital.id,
-              numero_ano: edital.numero_ano,
-              metodo_selecao: edital.metodo_selecao,
-              termos_modo: edital.termos_modo,
-              termos_valor: edital.termos_valor,
-              link_oficial: edital.link_oficial,
-              publicado: edital.publicado,
-              inscricoes_abertas: edital.inscricoes_abertas,
-            },
-          }),
-        });
-      }
+    const falhas: string[] = [];
 
-      if (res.ok) {
-        item.status = 'enviado';
-        item.enviado_em = new Date();
-        item.erro = null;
-        await this.ingestaoRepo.save(item);
-        onDone(true);
-      } else {
-        item.status = 'erro';
-        item.erro = 'HTTP ' + res.status;
-        await this.ingestaoRepo.save(item);
-        onDone(false, item.erro);
-      }
-    } catch (err) {
-      item.status = 'erro';
-      item.erro = err instanceof Error ? err.message : String(err);
-      await this.ingestaoRepo.save(item);
-      onDone(false, item.erro);
+    // 1. Documento de metadados (flags, termos, link) — responde perguntas
+    //    como "as inscrições estão abertas?" sem depender do texto do PDF.
+    const metaOk = await this.postKbIngestJson(
+      kbIngestUrl,
+      {
+        source_id: sourceId,
+        title: edital.numero_ano,
+        source_url: sourceUrl,
+        data: {
+          id: edital.id,
+          numero_ano: edital.numero_ano,
+          metodo_selecao: edital.metodo_selecao,
+          termos_modo: edital.termos_modo,
+          termos_valor: edital.termos_valor,
+          link_oficial: edital.link_oficial,
+          publicado: edital.publicado,
+          inscricoes_abertas: edital.inscricoes_abertas,
+        },
+      },
+      'metadados',
+    );
+    if (metaOk !== true) falhas.push(metaOk);
+
+    // 2. Um multipart por PDF do histórico.
+    const vigenteId = arquivos.length ? arquivos[arquivos.length - 1].id : null;
+    for (const arquivo of arquivos) {
+      if (!arquivo.arquivo) continue;
+      const pdfSourceId = editalPdfSourceId(sourceId, arquivo.id);
+      const erro = await this.postKbIngestPdf(
+        kbIngestUrl,
+        {
+          sourceId: pdfSourceId,
+          title: edital.numero_ano,
+          sourceUrl,
+          pdfId: arquivo.id,
+          pdfCreatedAt: arquivo.criado_em,
+          vigente: arquivo.id === vigenteId,
+          buffer: arquivo.arquivo,
+        },
+        `pdf ${arquivo.id}`,
+      );
+      if (erro !== true) falhas.push(erro);
     }
+
+    if (falhas.length === 0) {
+      item.status = 'enviado';
+      item.enviado_em = new Date();
+      item.erro = null;
+      await this.ingestaoRepo.save(item);
+      onDone(true);
+      return;
+    }
+
+    item.status = 'erro';
+    item.erro = falhas.join('; ');
+    await this.ingestaoRepo.save(item);
+    onDone(false, item.erro);
+  }
+
+  /**
+   * Envia o payload JSON de metadados ao kb-ingest.
+   * Retorna `true` em sucesso ou a descrição do erro.
+   */
+  private async postKbIngestJson(
+    kbIngestUrl: string,
+    payload: object,
+    rotulo: string,
+  ): Promise<true | string> {
+    const result = await this.n8nClient.call({
+      webhook: 'kb-ingest',
+      url: kbIngestUrl,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return result.ok ? true : `${rotulo}: ${result.erro}`;
+  }
+
+  /**
+   * Envia um PDF do histórico ao kb-ingest como multipart.
+   * Retorna `true` em sucesso ou a descrição do erro.
+   */
+  private async postKbIngestPdf(
+    kbIngestUrl: string,
+    pdf: {
+      sourceId: string;
+      title: string;
+      sourceUrl: string | null;
+      pdfId: number;
+      pdfCreatedAt: Date;
+      vigente: boolean;
+      buffer: Buffer;
+    },
+    rotulo: string,
+  ): Promise<true | string> {
+    const form = new FormData();
+    form.append('source_id', pdf.sourceId);
+    form.append('title', pdf.title);
+    if (pdf.sourceUrl) form.append('source_url', pdf.sourceUrl);
+    form.append('pdf_id', String(pdf.pdfId));
+    form.append('pdf_created_at', new Date(pdf.pdfCreatedAt).toISOString());
+    form.append('vigente', String(pdf.vigente));
+    // Copia para um Uint8Array próprio: `Buffer` pode apontar para um
+    // ArrayBuffer compartilhado, que não é um BlobPart válido.
+    const bytes = new Uint8Array(pdf.buffer.byteLength);
+    bytes.set(pdf.buffer);
+    form.append(
+      'file',
+      new Blob([bytes], { type: 'application/pdf' }),
+      `${pdf.sourceId}.pdf`,
+    );
+
+    const result = await this.n8nClient.call({
+      webhook: 'kb-ingest',
+      url: kbIngestUrl,
+      body: form,
+    });
+    return result.ok ? true : `${rotulo}: ${result.erro}`;
   }
 
   /**
@@ -594,6 +701,59 @@ export class AssistantService {
   }
 
   /**
+   * Diagnóstico dos webhooks n8n (admin).
+   *
+   * Combina a configuração atual (URLs + credenciais) com a última chamada
+   * registrada em `AssistantWebhookLogs`. Não faz chamadas de rede.
+   */
+  async status(): Promise<AssistantStatus> {
+    const diag = this.configCheck.diagnostics();
+
+    const ultimas = await this.webhookLogRepo
+      .createQueryBuilder('l')
+      .distinctOn(['l.webhook'])
+      .orderBy('l.webhook', 'ASC')
+      .addOrderBy('l.criado_em', 'DESC')
+      .getMany();
+
+    const porWebhook = new Map(ultimas.map((l) => [l.webhook, l]));
+
+    return {
+      credenciais: diag.credenciais,
+      avisos: diag.avisos,
+      webhooks: diag.webhooks.map((w) => {
+        const chave = WEBHOOK_LOG_KEY[w.envVar];
+        const ultima = chave ? porWebhook.get(chave) : undefined;
+        return {
+          envVar: w.envVar,
+          configurado: Boolean(w.url),
+          valida: w.valida,
+          problema: w.problema ?? null,
+          host: w.url ? this.safeHost(w.url) : null,
+          ultima_chamada: ultima
+            ? {
+                ok: ultima.ok,
+                http_code: ultima.http_code ?? null,
+                duracao_ms: ultima.duracao_ms ?? null,
+                erro: ultima.erro ?? null,
+                criado_em: ultima.criado_em,
+              }
+            : null,
+        };
+      }),
+    };
+  }
+
+  /** Extrai apenas o host da URL (nunca expõe path nem credenciais). */
+  private safeHost(url: string): string | null {
+    try {
+      return new URL(url).host;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Valida o áudio base64: formato válido e tamanho ≤ 25MB.
    * Retorna o base64 normalizado (sem espaços) para envio ao n8n.
    */
@@ -624,8 +784,8 @@ export class AssistantService {
 
   /**
    * Chama o webhook de chat do n8n com o contexto do candidato.
-   * Retorna null quando as variáveis de ambiente não estão configuradas,
-   * a requisição falha ou a resposta não é ok (→ fallback de FAQ).
+   * Retorna null quando a URL não está configurada, a requisição falha,
+   * dá timeout ou a resposta não é ok (→ fallback de FAQ).
    */
   private async callN8nChat(
     dto: ChatDto,
@@ -634,40 +794,30 @@ export class AssistantService {
     candidaturasAtivas: string[],
     audio?: string,
   ): Promise<N8nChatResult | null> {
-    const baseUrl = this.configService.get<string>('N8N_BASE_URL');
-    const chatUrl = this.configService.get<string>('N8N_CHAT_URL');
-    const n8nUser = this.configService.get<string>('N8N_USER');
-    const n8nPass = this.configService.get<string>('N8N_PASSWORD');
-
-    if (!baseUrl || !chatUrl || !n8nUser || !n8nPass) {
+    const chatUrl = this.configService.get<string>('N8N_CHAT_URL')?.trim();
+    if (!chatUrl) {
       return null;
     }
 
-    try {
-      const res = await globalThis.fetch(baseUrl + chatUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization:
-            'Basic ' + Buffer.from(`${n8nUser}:${n8nPass}`).toString('base64'),
-        },
-        body: JSON.stringify({
-          sessionId: dto.sessionId,
-          pageId: dto.pageId,
-          chatInput: dto.chatInput,
-          audio,
-          email,
-          cidade,
-          candidaturasAtivas,
-        }),
-      });
-      if (!res.ok) {
-        return null;
-      }
-      return (await res.json()) as N8nChatResult;
-    } catch {
+    const result = await this.n8nClient.call({
+      webhook: 'chat',
+      url: chatUrl,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: dto.sessionId,
+        pageId: dto.pageId,
+        chatInput: dto.chatInput,
+        audio,
+        email,
+        cidade,
+        candidaturasAtivas,
+      }),
+    });
+
+    if (!result.ok) {
       return null;
     }
+    return (result.json ?? null) as N8nChatResult | null;
   }
 
   /**
