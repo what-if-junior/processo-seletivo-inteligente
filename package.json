@@ -11,7 +11,10 @@
     "db:status": "./scripts/apply-sql.sh --status",
     "db:migrate": "./scripts/apply-sql.sh",
     "db:migrate:dry": "./scripts/apply-sql.sh --dry-run",
-    "db:baseline": "./scripts/apply-sql.sh --baseline"
+    "db:baseline": "./scripts/apply-sql.sh --baseline",
+    "db:seed-admin": "./scripts/seed-admin.sh",
+    "db:seed-admin:dry": "./scripts/seed-admin.sh --dry-run",
+    "db:seed-admin:status": "./scripts/seed-admin.sh --status"
   },
   "devDependencies": {
     "prettier": "^3.6.2",

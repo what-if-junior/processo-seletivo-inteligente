@@ -111,6 +111,39 @@ padrão; use `--include-seeds` para incluí-los. Para aplicar um único arquivo:
 > `npm run db:baseline` para marcá-los como aplicados **sem executá-los** — e
 > depois `npm run db:migrate` aplica só o que realmente falta.
 
+### Recriar o usuário admin (login 401 após recriar o volume)
+
+`npm run db:migrate` **pula os seeds** — então um banco migrado do zero fica com
+o schema completo e **nenhum usuário**, e o login falha com `401`. Para
+restaurar apenas o admin/gestor de desenvolvimento, use o seed idempotente:
+
+```bash
+npm run db:seed-admin:status   # o admin existe? tem senha? é gestor?
+npm run db:seed-admin:dry      # mostra o SQL sem executar
+npm run db:seed-admin          # cria/atualiza (padrão: admin@teste.com / admin123)
+```
+
+O script pode rodar quantas vezes quiser: ele faz `ON CONFLICT` por e-mail,
+reativa a conta (`ativo = true`), regrava a senha e garante a linha em
+`Gestores` (sem a qual o JWT sai com `role: "candidato"` e o `/admin` dá 403).
+Ele também **adota** um gestor cujo e-mail foi alterado, desde que o CPF já
+pertença a alguém que esteja em `Gestores` — nunca sequestra conta de candidato.
+
+Personalização por variáveis de ambiente:
+
+```bash
+ADMIN_EMAIL=admin@teste.com \
+ADMIN_SENHA=admin123 \
+ADMIN_NOME="Maria Gestora" \
+ADMIN_CPF=000.000.000-00 \
+ADMIN_FUNCAO="Coordenador de Processo Seletivo" \
+npm run db:seed-admin
+```
+
+> Senhas diferentes de `admin123` exigem o container `backend` no ar (é ele que
+> tem o módulo `bcrypt` para gerar o hash). Com o backend parado, o script usa o
+> hash pré-calculado de `admin123` e recusa qualquer outra senha.
+
 ## Desenvolvimento local (npm workspaces)
 
 Sem Docker, a partir da raiz do monorepo:

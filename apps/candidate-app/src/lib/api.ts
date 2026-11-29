@@ -1,10 +1,48 @@
 const TOKEN_KEY = "psi.candidate.access_token";
 
+/**
+ * `||` e não `??`: quando o build-arg chega vazio (variável do GitHub Actions
+ * não definida), o valor inlinado é "" — e `??` NÃO cai no fallback, gerando
+ * requests relativos para o próprio :3001.
+ */
+function buildTimeApiUrl(): string {
+  return process.env.NEXT_PUBLIC_API_URL || "http://localhost:5005";
+}
+
+let runtimeApiUrl: string | null = null;
+let runtimeConfigPromise: Promise<string | null> | null = null;
+
+/**
+ * Busca /api/config uma única vez. Esse endpoint lê `API_URL` em tempo de
+ * request, então corrigir o `.env` + reiniciar o container basta — sem
+ * rebuild da imagem (NEXT_PUBLIC_* é inlinada no build e não muda).
+ */
+export function loadRuntimeApiUrl(): Promise<string | null> {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (runtimeApiUrl) return Promise.resolve(runtimeApiUrl);
+  if (runtimeConfigPromise) return runtimeConfigPromise;
+
+  runtimeConfigPromise = fetch("/api/config", { cache: "no-store" })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data: { apiUrl?: string } | null) => {
+      const value = data?.apiUrl?.trim();
+      if (value) runtimeApiUrl = value;
+      return runtimeApiUrl;
+    })
+    .catch(() => null);
+
+  return runtimeConfigPromise;
+}
+
 export function getApiBaseUrl(): string {
   if (typeof window === "undefined") {
-    return process.env.BACKEND_SERVICE_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5005";
+    return (
+      process.env.BACKEND_SERVICE_URL ||
+      process.env.NEXT_PUBLIC_API_URL ||
+      "http://localhost:5005"
+    );
   }
-  return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5005";
+  return runtimeApiUrl ?? buildTimeApiUrl();
 }
 
 export function getAccessToken(): string | null {
@@ -42,6 +80,9 @@ export async function apiFetch<T>(
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
 
+  // Garante que a URL de runtime (/api/config) foi carregada antes do fetch.
+  await loadRuntimeApiUrl();
+
   const res = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers,
@@ -66,6 +107,8 @@ export async function apiFetchBlob(path: string): Promise<Blob> {
   const headers = new Headers();
   const token = getAccessToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  await loadRuntimeApiUrl();
 
   const res = await fetch(`${getApiBaseUrl()}${path}`, { headers });
   if (!res.ok) {

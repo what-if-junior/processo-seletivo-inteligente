@@ -60,6 +60,8 @@ services:
     environment:
       BACKEND_SERVICE_URL: ${BACKEND_SERVICE_URL}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      # Lida em runtime por /api/config — corrige a URL do browser sem rebuild.
+      API_URL: ${NEXT_PUBLIC_API_URL}
       PORT: 3000
       HOSTNAME: 0.0.0.0
 
@@ -80,6 +82,7 @@ services:
     environment:
       BACKEND_SERVICE_URL: ${BACKEND_SERVICE_URL}
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      API_URL: ${NEXT_PUBLIC_API_URL}
       NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
       PORT: 3001
       HOSTNAME: 0.0.0.0
