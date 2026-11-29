@@ -115,7 +115,7 @@ jobs:
             done
 
             # 4. Pull and recreate only app containers (Postgres stays up)
-            $COMPOSE pull backend admin-web candidate-app
-            $COMPOSE up -d --no-deps --force-recreate backend admin-web candidate-app
+            $COMPOSE docker compose -f docker-compose.yaml -f docker-compose.prod.yaml pull admin-web candidate-app 
+            $COMPOSE docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --no-deps --force-recreate admin-web candidate-app docker ps
             docker image prune -f
           EOF
