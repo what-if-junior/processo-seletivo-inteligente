@@ -145,7 +145,13 @@ ao webhook configurado em `N8N_CHAT_URL` um JSON com estes campos:
 > `N8N_CHAT_URL` deve apontar para o caminho do Webhook (ex.: `/webhook/chat`),
 > com Basic Auth habilitado (`N8N_USER` / `N8N_PASSWORD`).
 
-`sessionId`, `pageId` e `audio` são omitidos quando não foram informados.
+`sessionId` é **sempre** enviado: quando o cliente não informa um, o backend
+gera um UUID e passa a usá-lo no payload, na auditoria e na resposta — o
+workflow do n8n depende dele para manter a conversa, e `JSON.stringify`
+descartaria um valor `undefined`. O widget guarda o id devolvido em
+`sessionStorage` para reenviá-lo nas mensagens seguintes.
+
+`pageId` e `audio` são omitidos quando não foram informados.
 `audio`, quando presente, é base64 e tem limite de 25 MiB. Com JWT válido, o
 backend acrescenta `email`, `cidade` e `candidaturasAtivas` com o contexto do
 candidato; sem usuário autenticado, os campos são nulos ou lista vazia.
@@ -174,8 +180,10 @@ texto do agente.
 Se o n8n não estiver configurado, retornar status HTTP não-2xx ou falhar na
 requisição, o backend usa a FAQ correspondente do Hub ou uma mensagem genérica.
 O retorno de `POST /assistant/chat` inclui `resposta`, `messageId`,
-`sessionId`, `precisaLogin`, `sources`, `sentiment` e `audio`. Use o
-`messageId` em `POST /assistant/feedback` com `thumbs: "up"` ou `"down"`.
+`sessionId`, `precisaLogin`, `sources`, `sentiment` e `audio`. O `sessionId`
+vem sempre preenchido (o gerado, quando o cliente não enviou nenhum) — é o
+valor que o cliente deve reter. Use o `messageId` em `POST /assistant/feedback`
+com `thumbs: "up"` ou `"down"`.
 
 ### Ingestão RAG de editais
 
@@ -228,12 +236,15 @@ Um multipart por PDF (`multipart/form-data`), do mais antigo ao mais recente:
 e armazenado na fila no momento do enfileiramento. Cada PDF recebe o sufixo
 `#pdf-<arquivoId>`, então todas as versões (edital original + retificações)
 coexistem no índice e podem ser filtradas por `pdf_created_at` — útil para
-responder perguntas relativas a uma fase do cronograma. Reenviar o mesmo
-`source_id` substitui os vetores antigos (dedup/re-index no n8n).
+responder perguntas relativas a uma fase do cronograma.
 
-Para `delete`, o backend remove os vetores diretamente do Postgres
-(`psi_knowledge_base`) pelo `source_id` base **e** por todos os
-`<source_id>#pdf-%` — não há chamada HTTP.
+**A dedup é do backend, não do n8n.** Tanto para `insert`/`update` quanto para
+`delete`, o backend remove do Postgres (`psi_knowledge_base`) os vetores do
+`source_id` base **e** de todos os `<source_id>#pdf-%`. O insert do PGVector não
+deduplica, então reindexar sem essa limpeza duplicaria todos os chunks. A limpeza
+roda **antes** de qualquer requisição ao webhook: se falhar, o item é marcado
+`erro` (com prefixo `dedup:`) sem enviar nada. O workflow do n8n apenas embeda e
+insere; `delete` não faz chamada HTTP.
 
 O item da fila só é marcado `enviado` quando **todas** as requisições retornam
 2xx; caso contrário `erro` lista quais documentos falharam (ex.:
@@ -243,6 +254,12 @@ O item da fila só é marcado `enviado` quando **todas** as requisições retorn
 > tem limite padrão de 16 MB, que o overhead do multipart pode estourar —
 > configure `N8N_PAYLOAD_SIZE_MAX=32` na instância n8n. Workflow de referência
 > em `n8n/examples/kb-ingest.workflow.json`.
+>
+> **Credencial Postgres do n8n.** Os nós do workflow precisam de uma credencial
+> apontando para o banco da **aplicação** (`DATABASE_NAME`), em host e porta
+> alcançáveis a partir do container do n8n — dentro do Docker, o host é o nome
+> do serviço (`postgres`). Se a credencial apontar para outro banco, os nós
+> falham com `relation "public.psi_knowledge_base" does not exist`.
 
 **legado (depreciado)** — sem `N8N_KB_INGEST_URL`, o backend envia a lista
 `[{ id, ... }]` para `N8N_BASE_URL + N8N_INGEST_URL`, com `delete` como

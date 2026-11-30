@@ -56,6 +56,25 @@ export function setAccessToken(token: string | null): void {
   else window.sessionStorage.removeItem(TOKEN_KEY);
 }
 
+const CHAT_SESSION_KEY = "psi.candidate.chat_session";
+
+/**
+ * Id da conversa do assistente virtual. O backend gera um quando o cliente não
+ * envia, então persistimos o valor devolvido para que as mensagens seguintes
+ * continuem a mesma conversa (sem ele o workflow do n8n falha).
+ * Em `sessionStorage` — mesmo escopo do token — some ao fechar a aba.
+ */
+export function getChatSessionId(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.sessionStorage.getItem(CHAT_SESSION_KEY);
+}
+
+export function setChatSessionId(sessionId: string | null): void {
+  if (typeof window === "undefined") return;
+  if (sessionId) window.sessionStorage.setItem(CHAT_SESSION_KEY, sessionId);
+  else window.sessionStorage.removeItem(CHAT_SESSION_KEY);
+}
+
 export class ApiError extends Error {
   status: number;
   body: unknown;

@@ -11,7 +11,7 @@ import {
   RefreshCw, HelpCircle, Plus
 } from "lucide-react"
 import { login, logout, loginPayloadFromIdentifier, register } from "./lib/auth"
-import { apiFetch, getAccessToken } from "./lib/api"
+import { apiFetch, getAccessToken, getChatSessionId, setChatSessionId } from "./lib/api"
 import { useDocumentos, useInscricoes, useOfertas, useProfile } from "./lib/hooks"
 import {
   tipoVagaFromWizard,
@@ -421,7 +421,7 @@ function ChatModal({ onClose }: { onClose: () => void }) {
   ])
   const [input, setInput] = useState("")
   const [loading, setLoading] = useState(false)
-  const sessionIdRef = useRef<string | null>(null)
+  const sessionIdRef = useRef<string | null>(getChatSessionId())
 
   async function send(text: string) {
     const trimmed = text.trim()
@@ -437,7 +437,10 @@ function ChatModal({ onClose }: { onClose: () => void }) {
           sessionId: sessionIdRef.current ?? undefined,
         }),
       })
-      if (res.sessionId) sessionIdRef.current = res.sessionId
+      if (res.sessionId) {
+        sessionIdRef.current = res.sessionId
+        setChatSessionId(res.sessionId)
+      }
       setMsgs(m => [...m, { from: "bot", text: res.resposta }])
     } catch {
       setMsgs(m => [...m, { from: "bot", text: "Desculpe, não consegui responder agora. Tente novamente em instantes." }])

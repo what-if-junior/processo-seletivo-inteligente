@@ -23,6 +23,10 @@ import { HubService } from '../hub/hub.service';
 
 const N8N_VARS = ['N8N_BASE_URL', 'N8N_CHAT_URL', 'N8N_USER', 'N8N_PASSWORD'];
 
+/** Formato do UUID v4 gerado por `randomUUID`. */
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function makeOkResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -269,6 +273,41 @@ describe('AssistantService', () => {
       expect(res.precisaLogin).toBe(false);
       expect(interacaoRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({ id_usuario: 42 }),
+      );
+    });
+
+    it('#2b without sessionId: mints one id and reuses it in n8n payload, audit row and response', async () => {
+      mockN8nConfig();
+      fetchSpy.mockResolvedValue(
+        makeOkResponse({ output: 'ok', sources: null, sentiment: null }),
+      );
+
+      const res = await service.chat({ chatInput: 'oi' }, null);
+
+      // Sem isso o payload sairia sem `sessionId` (JSON.stringify descarta
+      // undefined) e o workflow do n8n falharia.
+      expect(res.sessionId).toMatch(UUID_RE);
+      const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
+      expect(body.sessionId).toBe(res.sessionId);
+      expect(interacaoRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ session_id: res.sessionId }),
+      );
+    });
+
+    it('#2c keeps the sessionId supplied by the client', async () => {
+      mockN8nConfig();
+      fetchSpy.mockResolvedValue(
+        makeOkResponse({ output: 'ok', sources: null, sentiment: null }),
+      );
+
+      const res = await service.chat(
+        { chatInput: 'oi', sessionId: 's-cliente' },
+        null,
+      );
+
+      expect(res.sessionId).toBe('s-cliente');
+      expect(JSON.parse(fetchSpy.mock.calls[0][1].body).sessionId).toBe(
+        's-cliente',
       );
     });
 
@@ -593,6 +632,86 @@ describe('AssistantService', () => {
       expect(pdf2.get('source_id')).toBe('edital-001-2026#pdf-120');
       expect(pdf2.get('pdf_created_at')).toBe('2026-05-15T00:00:00.000Z');
       expect(pdf2.get('vigente')).toBe('true');
+    });
+
+    it('#16d insert dedups by source_id before sending anything', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 5,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalArquivoQb.getMany.mockResolvedValue([]);
+      fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
+
+      await service.flushIngestoes();
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        expect.stringContaining(`metadata->>'source_id' LIKE $1 || '#pdf-%'`),
+        ['edital-001-2026'],
+      );
+      // A limpeza é pré-condição: roda antes de qualquer POST.
+      expect(ingestaoRepo.query.mock.invocationCallOrder[0]).toBeLessThan(
+        fetchSpy.mock.invocationCallOrder[0],
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('#16e update resolves source_id from the edital and dedups too', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 6,
+          id_edital: 10,
+          operacao: 'update',
+          status: 'pendente',
+          source_id: null,
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalArquivoQb.getMany.mockResolvedValue([]);
+      fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
+
+      await service.flushIngestoes();
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        expect.stringContaining(`metadata->>'source_id' = $1`),
+        ['edital-001-2026'],
+      );
+    });
+
+    it('#16f aborts the item without POSTing when the dedup delete fails', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.find.mockResolvedValue([
+        {
+          id: 7,
+          id_edital: 10,
+          operacao: 'insert',
+          status: 'pendente',
+          source_id: 'edital-001-2026',
+        },
+      ]);
+      editalRepo.findOne.mockResolvedValue(fullEdital);
+      ingestaoRepo.query.mockRejectedValueOnce(
+        new Error('relation "public.psi_knowledge_base" does not exist'),
+      );
+
+      const result = await service.flushIngestoes();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.enviados).toBe(0);
+      expect(result.erros).toBe(1);
+      expect(ingestaoRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'erro',
+          erro: expect.stringContaining('dedup:'),
+        }),
+      );
     });
 
     it('#16b sends only metadata JSON when the edital has no PDF', async () => {

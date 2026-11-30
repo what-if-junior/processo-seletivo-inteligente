@@ -229,8 +229,15 @@ export class AssistantService {
     // 2. Validação do áudio (base64 + limite de 25MB).
     const audio = dto.audio ? this.validateAudio(dto.audio) : undefined;
 
-    // 3. Chamada ao n8n (null quando não configurado ou em falha).
+    // 3. Sessão da conversa: reaproveita o id do cliente ou gera um novo. O
+    //    mesmo id vai para o payload do n8n, para a auditoria e para a
+    //    resposta — é o que permite ao widget manter o histórico entre
+    //    mensagens (sem isso o n8n recebe a requisição sem `sessionId`).
+    const sessionId = dto.sessionId ?? randomUUID();
+
+    // 4. Chamada ao n8n (null quando não configurado ou em falha).
     const n8nResult = await this.callN8nChat(
+      sessionId,
       dto,
       email,
       cidade,
@@ -238,17 +245,17 @@ export class AssistantService {
       audio,
     );
 
-    // 4. Resposta final: n8n ou fallback determinístico de FAQ.
+    // 5. Resposta final: n8n ou fallback determinístico de FAQ.
     const resposta =
       n8nResult?.output ?? (await this.faqFallback(dto.chatInput));
     const sources = n8nResult?.sources ?? null;
     const sentiment = n8nResult?.sentiment ?? null;
     const respostaAudio = n8nResult?.audio ?? null;
 
-    // 5. Auditoria da interação.
+    // 6. Auditoria da interação.
     const saved = await this.interacaoRepo.save(
       this.interacaoRepo.create({
-        session_id: dto.sessionId ?? randomUUID(),
+        session_id: sessionId,
         id_usuario: idUsuario,
         page_id: dto.pageId ?? null,
         chat_input: dto.chatInput,
@@ -262,7 +269,7 @@ export class AssistantService {
     return {
       resposta,
       messageId: saved.id,
-      sessionId: dto.sessionId,
+      sessionId,
       precisaLogin: !email,
       sources,
       sentiment,
@@ -466,8 +473,10 @@ export class AssistantService {
    *   (o edital pode já ter sido apagado, então o `source_id` é resolvido a
    *   partir da fila ou, em último caso, do `numero_ano` do edital). Remove
    *   também os vetores de cada PDF (`<source_id>#pdf-<arquivoId>`).
-   * - `insert`/`update`: envia **um documento de metadados** (JSON) e **um
-   *   multipart por PDF do histórico** do edital. Cada PDF recebe
+   * - `insert`/`update`: remove primeiro os chunks antigos do `source_id`
+   *   (dedup no backend — o insert do PGVector não deduplica) e então envia
+   *   **um documento de metadados** (JSON) e **um multipart por PDF do
+   *   histórico** do edital. Cada PDF recebe
    *   `source_id = <base>#pdf-<arquivoId>` e os campos `pdf_id`,
    *   `pdf_created_at` e `vigente`, permitindo filtrar o índice por data de
    *   publicação (ex.: fases do cronograma).
@@ -489,12 +498,7 @@ export class AssistantService {
 
       try {
         // Remove o documento de metadados e todos os PDFs do histórico.
-        await this.ingestaoRepo.query(
-          `DELETE FROM public.psi_knowledge_base
-            WHERE metadata->>'source_id' = $1
-               OR metadata->>'source_id' LIKE $1 || '#pdf-%'`,
-          [sourceId],
-        );
+        await this.deleteKbChunksBySourceId(sourceId);
         item.status = 'enviado';
         item.enviado_em = new Date();
         item.erro = null;
@@ -524,6 +528,20 @@ export class AssistantService {
     const sourceUrl =
       edital.link_oficial ??
       (edital.termos_modo === 'URL' ? edital.termos_valor : null);
+
+    // Dedup: remove os chunks anteriores deste `source_id` antes de reindexar.
+    // O insert do PGVector não deduplica, então sem isso cada reindexação
+    // duplicaria todos os chunks. É pré-condição: se falhar, aborta o item sem
+    // enviar nada, para não gravar por cima de um índice sujo.
+    try {
+      await this.deleteKbChunksBySourceId(sourceId);
+    } catch (err) {
+      item.status = 'erro';
+      item.erro = `dedup: ${err instanceof Error ? err.message : String(err)}`;
+      await this.ingestaoRepo.save(item);
+      onDone(false, item.erro);
+      return;
+    }
 
     // Histórico completo de PDFs (mais antigo primeiro) → cada versão é
     // indexada separadamente e identificada pela data de upload.
@@ -657,6 +675,22 @@ export class AssistantService {
   }
 
   /**
+   * Remove do índice todos os chunks de um `source_id`: o documento de
+   * metadados (id base) e cada PDF do histórico (`<source_id>#pdf-<id>`).
+   *
+   * É a única rotina de dedup do RAG — o n8n apenas embeda e insere. Lança em
+   * falha para que o chamador decida abortar o item.
+   */
+  private async deleteKbChunksBySourceId(sourceId: string): Promise<void> {
+    await this.ingestaoRepo.query(
+      `DELETE FROM public.psi_knowledge_base
+        WHERE metadata->>'source_id' = $1
+           OR metadata->>'source_id' LIKE $1 || '#pdf-%'`,
+      [sourceId],
+    );
+  }
+
+  /**
    * Resolve o `source_id` de um item da fila: usa o valor armazenado na fila
    * ou, se ausente, deriva do `numero_ano` do edital (quando ainda existe).
    */
@@ -786,8 +820,12 @@ export class AssistantService {
    * Chama o webhook de chat do n8n com o contexto do candidato.
    * Retorna null quando a URL não está configurada, a requisição falha,
    * dá timeout ou a resposta não é ok (→ fallback de FAQ).
+   *
+   * `sessionId` é sempre enviado (o serviço gera um quando o cliente não
+   * informa), pois o workflow do n8n depende dele para manter a conversa.
    */
   private async callN8nChat(
+    sessionId: string,
     dto: ChatDto,
     email: string | null,
     cidade: string | null,
@@ -804,7 +842,7 @@ export class AssistantService {
       url: chatUrl,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId: dto.sessionId,
+        sessionId,
         pageId: dto.pageId,
         chatInput: dto.chatInput,
         audio,
