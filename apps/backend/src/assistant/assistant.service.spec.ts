@@ -611,6 +611,10 @@ describe('AssistantService', () => {
         expect.objectContaining({
           source_id: 'edital-001-2026',
           title: '001/2026',
+          // Sem `edital_id`/`numero_ano` no topo, o workflow não tem de onde
+          // tirar os metadados dos chunks (o `data` vira o *texto* indexado).
+          edital_id: 10,
+          numero_ano: '001/2026',
         }),
       );
 
@@ -624,12 +628,15 @@ describe('AssistantService', () => {
       }
       const pdf1 = fetchSpy.mock.calls[1][1].body as FormData;
       expect(pdf1.get('source_id')).toBe('edital-001-2026#pdf-99');
+      expect(pdf1.get('edital_id')).toBe('10');
+      expect(pdf1.get('numero_ano')).toBe('001/2026');
       expect(pdf1.get('pdf_id')).toBe('99');
       expect(pdf1.get('pdf_created_at')).toBe('2026-01-10T00:00:00.000Z');
       expect(pdf1.get('vigente')).toBe('false');
 
       const pdf2 = fetchSpy.mock.calls[2][1].body as FormData;
       expect(pdf2.get('source_id')).toBe('edital-001-2026#pdf-120');
+      expect(pdf2.get('edital_id')).toBe('10');
       expect(pdf2.get('pdf_created_at')).toBe('2026-05-15T00:00:00.000Z');
       expect(pdf2.get('vigente')).toBe('true');
     });
@@ -737,6 +744,11 @@ describe('AssistantService', () => {
         source_id: 'edital-001-2026',
         title: '001/2026',
         source_url: 'https://example.com/edital.pdf',
+        // Metadados que o workflow grava nos chunks (o `data` é o texto).
+        doc_type: 'metadata',
+        edital_id: 10,
+        numero_ano: '001/2026',
+        vigente: true,
         data: {
           id: 10,
           numero_ano: '001/2026',

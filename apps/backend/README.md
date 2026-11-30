@@ -45,7 +45,7 @@ O backend lê as seguintes variáveis (todas já presentes em `.env.sample`):
 | `SECRET_OR_KEY` | segredo para validar o JWT (deve ser igual ao de assinatura) |
 | `WEB_ORIGIN` | origens CORS permitidas (separadas por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
 | `N8N_CHAT_URL` | URL **absoluta** do webhook de chat (ex.: `https://n8n.exemplo.com/webhook/chat`) |
-| `N8N_KB_INGEST_URL` | URL **absoluta** do webhook kb-ingest (RAG), contrato `{ source_id, title, source_url, data }` + multipart por PDF |
+| `N8N_KB_INGEST_URL` | URL **absoluta** do webhook kb-ingest (RAG), contrato `{ source_id, title, source_url, doc_type, edital_id, numero_ano, vigente, data }` + multipart por PDF |
 | `N8N_BASE_URL` | **depreciado** — só usado pelo contrato legado de ingestão |
 | `N8N_INGEST_URL` | **depreciado** — caminho do webhook de ingestão legado (ex.: `/webhook/ingest`) |
 | `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n (compartilhado) |
@@ -138,17 +138,21 @@ ao webhook configurado em `N8N_CHAT_URL` um JSON com estes campos:
 }
 ```
 
-> **Importante — tipo de nó no n8n.** O backend fala um contrato JSON simples
-> (request `{ chatInput, ... }` → response `{ output }`). Use um nó **Webhook**
-> comum (não o nó `Chat Trigger` do `@n8n/chat`, que usa o protocolo de
-> streaming do widget `@n8n/chat` e não é compatível com este contrato). O
-> `N8N_CHAT_URL` deve apontar para o caminho do Webhook (ex.: `/webhook/chat`),
-> com Basic Auth habilitado (`N8N_USER` / `N8N_PASSWORD`).
+> **Contrato do nó de chat.** O backend fala um JSON simples, nos dois sentidos:
+> request `{ chatInput, sessionId, ... }` → response `{ output }`. O workflow em
+> produção (`n8n/examples/kb-ingest.workflow.json`) usa o nó **Chat Trigger**
+> (`When chat message received`), que é compatível porque lê exatamente
+> `chatInput` e `sessionId` do corpo. Um nó **Webhook** comum também serve — o
+> que não serve é trocar o formato do corpo ou encapsular a resposta. O
+> `N8N_CHAT_URL` deve apontar para o caminho do nó (ex.: `/webhook/<id>/chat`
+> para o Chat Trigger, `/webhook/chat` para um Webhook), com Basic Auth
+> habilitado (`N8N_USER` / `N8N_PASSWORD`).
 
 `sessionId` é **sempre** enviado: quando o cliente não informa um, o backend
 gera um UUID e passa a usá-lo no payload, na auditoria e na resposta — o
 workflow do n8n depende dele para manter a conversa, e `JSON.stringify`
-descartaria um valor `undefined`. O widget guarda o id devolvido em
+descartaria um valor `undefined`. Sem ele o `Postgres Chat Memory` falha com
+`NodeOperationError: No session ID found`. O widget guarda o id devolvido em
 `sessionStorage` para reenviá-lo nas mensagens seguintes.
 
 `pageId` e `audio` são omitidos quando não foram informados.
@@ -207,6 +211,10 @@ Documento de metadados (`Content-Type: application/json`):
   "source_id": "edital-001-2026",
   "title": "001/2026",
   "source_url": "https://example.org/edital.pdf",
+  "doc_type": "metadata",
+  "edital_id": 123,
+  "numero_ano": "001/2026",
+  "vigente": true,
   "data": {
     "id": 123,
     "numero_ano": "001/2026",
@@ -220,6 +228,9 @@ Documento de metadados (`Content-Type: application/json`):
 }
 ```
 
+`data` é o **texto indexado** (responde "as inscrições estão abertas?" sem ler
+nenhum PDF); as chaves irmãs viram **metadados** dos chunks.
+
 Um multipart por PDF (`multipart/form-data`), do mais antigo ao mais recente:
 
 | Campo | Conteúdo |
@@ -227,6 +238,9 @@ Um multipart por PDF (`multipart/form-data`), do mais antigo ao mais recente:
 | `source_id` | `edital-<numero_ano>#pdf-<arquivoId>` |
 | `title` | `numero_ano` do edital |
 | `source_url` | link oficial (omitido quando ausente) |
+| `doc_type` | `pdf` |
+| `edital_id` | `Editais.id` |
+| `numero_ano` | `numero_ano` do edital |
 | `pdf_id` | `EditalArquivos.id` |
 | `pdf_created_at` | data de upload em ISO 8601 |
 | `vigente` | `"true"` no PDF mais recente, `"false"` nas versões antigas |
@@ -238,13 +252,32 @@ e armazenado na fila no momento do enfileiramento. Cada PDF recebe o sufixo
 coexistem no índice e podem ser filtradas por `pdf_created_at` — útil para
 responder perguntas relativas a uma fase do cronograma.
 
-**A dedup é do backend, não do n8n.** Tanto para `insert`/`update` quanto para
-`delete`, o backend remove do Postgres (`psi_knowledge_base`) os vetores do
-`source_id` base **e** de todos os `<source_id>#pdf-%`. O insert do PGVector não
-deduplica, então reindexar sem essa limpeza duplicaria todos os chunks. A limpeza
-roda **antes** de qualquer requisição ao webhook: se falhar, o item é marcado
-`erro` (com prefixo `dedup:`) sem enviar nada. O workflow do n8n apenas embeda e
-insere; `delete` não faz chamada HTTP.
+**Metadados dos chunks.** O workflow copia os campos acima (`doc_type`,
+`edital_id`, `numero_ano`, `pdf_id`, `pdf_created_at`, `vigente`) para o
+`metadata` de cada chunk, junto de `source_id`, `source_name` e `source_url`.
+Campo ausente no payload é omitido do chunk, não gravado vazio — por isso os
+`pdf_*` só vão no multipart. `vigente` é a string `"true"`/`"false"`, e o
+documento de metadados é sempre `vigente: "true"` (é reescrito a partir da linha
+atual de `Editais`). Os índices de `edital_id`, `pdf_created_at` e `vigente`
+estão em `database/25_w34_kb_metadata_indexes.sql`.
+
+**A dedup tem duas camadas, com papéis diferentes.** O insert do PGVector não
+deduplica, então reindexar sem limpeza duplicaria todos os chunks.
+
+1. **O backend é dono da limpeza ampla.** Tanto para `insert`/`update` quanto
+   para `delete`, o backend remove do Postgres (`psi_knowledge_base`) os vetores
+   do `source_id` base **e** de todos os `<source_id>#pdf-%`. Essa é a limpeza
+   que remove órfãos — uma retificação apagada, ou um PDF reenviado com outro
+   `arquivoId`. Ela roda **antes** de qualquer requisição ao webhook: se falhar,
+   o item é marcado `erro` (com prefixo `dedup:`) sem enviar nada. `delete` não
+   faz chamada HTTP.
+2. **O workflow mantém cada requisição idempotente.** Os nós
+   `Delete Old Chunks (Files)` e `Delete Old Chunks (JSON)` repetem a limpeza
+   por requisição, com match **exato** em `source_id` — no caminho de PDF,
+   limpam só aquela versão, imediatamente antes de reinseri-la. Como o backend
+   já removeu base + `#pdf-%` e roda primeiro, a sobreposição é idempotente;
+   eles são complementares, não concorrentes. Detalhes em
+   `n8n/examples/kb-ingest.README.md`.
 
 O item da fila só é marcado `enviado` quando **todas** as requisições retornam
 2xx; caso contrário `erro` lista quais documentos falharam (ex.:

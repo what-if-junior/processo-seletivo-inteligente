@@ -477,9 +477,12 @@ export class AssistantService {
    *   (dedup no backend — o insert do PGVector não deduplica) e então envia
    *   **um documento de metadados** (JSON) e **um multipart por PDF do
    *   histórico** do edital. Cada PDF recebe
-   *   `source_id = <base>#pdf-<arquivoId>` e os campos `pdf_id`,
-   *   `pdf_created_at` e `vigente`, permitindo filtrar o índice por data de
-   *   publicação (ex.: fases do cronograma).
+   *   `source_id = <base>#pdf-<arquivoId>` e os campos `edital_id`,
+   *   `numero_ano`, `pdf_id`, `pdf_created_at` e `vigente`, permitindo filtrar
+   *   o índice por edital e por data de publicação (ex.: fases do cronograma).
+   *   Esses mesmos campos são gravados nos metadados de cada chunk pelo
+   *   workflow (`n8n/examples/kb-ingest.workflow.json`) e indexados por
+   *   `database/25_w34_kb_metadata_indexes.sql`.
    */
   private async flushKbIngestItem(
     item: AssistantIngestao,
@@ -563,6 +566,15 @@ export class AssistantService {
         source_id: sourceId,
         title: edital.numero_ano,
         source_url: sourceUrl,
+        // Identificadores que o workflow grava nos metadados dos chunks: sem
+        // eles o índice não responde "tudo deste processo" nem filtra por
+        // versão, mesmo com os índices de 25_w34_kb_metadata_indexes.sql.
+        // `doc_type`/`vigente` descrevem o próprio documento: ele é reescrito a
+        // partir da linha atual de `Editais`, então é sempre a versão vigente.
+        doc_type: 'metadata',
+        edital_id: edital.id,
+        numero_ano: edital.numero_ano,
+        vigente: true,
         data: {
           id: edital.id,
           numero_ano: edital.numero_ano,
@@ -589,6 +601,8 @@ export class AssistantService {
           sourceId: pdfSourceId,
           title: edital.numero_ano,
           sourceUrl,
+          editalId: edital.id,
+          numeroAno: edital.numero_ano,
           pdfId: arquivo.id,
           pdfCreatedAt: arquivo.criado_em,
           vigente: arquivo.id === vigenteId,
@@ -642,6 +656,8 @@ export class AssistantService {
       sourceId: string;
       title: string;
       sourceUrl: string | null;
+      editalId: number;
+      numeroAno: string;
       pdfId: number;
       pdfCreatedAt: Date;
       vigente: boolean;
@@ -653,6 +669,9 @@ export class AssistantService {
     form.append('source_id', pdf.sourceId);
     form.append('title', pdf.title);
     if (pdf.sourceUrl) form.append('source_url', pdf.sourceUrl);
+    form.append('edital_id', String(pdf.editalId));
+    form.append('numero_ano', pdf.numeroAno);
+    form.append('doc_type', 'pdf');
     form.append('pdf_id', String(pdf.pdfId));
     form.append('pdf_created_at', new Date(pdf.pdfCreatedAt).toISOString());
     form.append('vigente', String(pdf.vigente));
