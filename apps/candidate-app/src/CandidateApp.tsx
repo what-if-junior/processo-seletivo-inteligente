@@ -10,6 +10,8 @@ import {
   Award, UserCheck,
   RefreshCw, HelpCircle, Plus
 } from "lucide-react"
+import ReactMarkdown, { type Components } from "react-markdown"
+import remarkGfm from "remark-gfm"
 import { login, logout, loginPayloadFromIdentifier, register } from "./lib/auth"
 import { apiFetch, getAccessToken, getChatSessionId, setChatSessionId } from "./lib/api"
 import { useDocumentos, useInscricoes, useOfertas, useProfile } from "./lib/hooks"
@@ -415,6 +417,76 @@ function BottomNav({ active, onChange }: { active: NavTab; onChange: (t: NavTab)
 // ─── Chat Modal ───────────────────────────────────────────────────────────────
 const FAQS = ["Como me inscrever?", "Onde enviar documentos?", "Como funciona o sorteio?", "Qual é o prazo?"]
 
+const MD_HEADING = "font-bold text-[15px] mt-2 mb-1 leading-snug"
+const MD_LIST = "my-1 pl-5 space-y-0.5 marker:text-[#4E6859]"
+const MD_LINK = "underline text-[#2A7B3E] font-medium break-words"
+
+/**
+ * Mapa de elementos do Markdown da resposta.
+ *
+ * Existe porque o Preflight do Tailwind zera `list-style`/`padding` de `ul`/`ol`
+ * e o tamanho/peso de `h1`-`h6`: sem ele a lista sairia sem marcadores e os
+ * títulos iguais ao texto. Os títulos são rebaixados um nível (h1→h3) para a
+ * resposta não competir com o `h1`/`h2` da própria tela — o papel de `heading`
+ * continua existindo, o que importa para leitor de tela.
+ */
+const MD_COMPONENTS: Components = {
+  p: ({ node, ...props }) => <p className="mb-2 last:mb-0" {...props} />,
+  h1: ({ node, ...props }) => <h3 className={MD_HEADING} {...props} />,
+  h2: ({ node, ...props }) => <h4 className={MD_HEADING} {...props} />,
+  h3: ({ node, ...props }) => <h5 className={MD_HEADING} {...props} />,
+  h4: ({ node, ...props }) => <h6 className={MD_HEADING} {...props} />,
+  h5: ({ node, ...props }) => <h6 className={MD_HEADING} {...props} />,
+  h6: ({ node, ...props }) => <h6 className={MD_HEADING} {...props} />,
+  ul: ({ node, ...props }) => <ul className={`list-disc ${MD_LIST}`} {...props} />,
+  ol: ({ node, ...props }) => <ol className={`list-decimal ${MD_LIST}`} {...props} />,
+  li: ({ node, ...props }) => <li {...props} />,
+  a: ({ node, ...props }) => <a className={MD_LINK} target="_blank" rel="noopener noreferrer" {...props} />,
+  code: ({ node, ...props }) => <code className="bg-black/5 rounded px-1 py-0.5 font-mono text-[12px]" {...props} />,
+  pre: ({ node, ...props }) => <pre className="bg-black/5 rounded-lg p-2 my-1 overflow-x-auto text-[12px]" {...props} />,
+  blockquote: ({ node, ...props }) => <blockquote className="border-l-2 border-[#A8C4B0] pl-2 my-1 text-[#4E6859]" {...props} />,
+  hr: ({ node, ...props }) => <hr className="my-2 border-[#D1E8D7]" {...props} />,
+  table: ({ node, ...props }) => (
+    <div className="my-1 overflow-x-auto">
+      <table className="w-full text-xs" {...props} />
+    </div>
+  ),
+  th: ({ node, ...props }) => <th className="text-left font-semibold border-b border-[#D1E8D7] px-1 py-0.5" {...props} />,
+  td: ({ node, ...props }) => <td className="border-b border-[#E4EBE6] px-1 py-0.5" {...props} />,
+  // Imagem vira link: um `<img>` remoto carregaria sozinho no render (e uma
+  // imagem quebrada na bolha é pior que um link).
+  img: (props) => {
+    const src = typeof props.src === "string" ? props.src : ""
+    const alt = typeof props.alt === "string" ? props.alt : ""
+    return src ? (
+      <a href={src} target="_blank" rel="noopener noreferrer" className={`${MD_LINK} break-all`}>{alt || src}</a>
+    ) : (
+      <span>{alt}</span>
+    )
+  },
+}
+
+/**
+ * Resposta do assistente: o agente do n8n responde em Markdown, e sem isto o
+ * candidato lê `**negrito**` e uma lista achatada num parágrafo só.
+ *
+ * O HTML cru da resposta não vira elemento: o react-markdown só renderiza HTML
+ * com o plugin `rehype-raw`, que não usamos. Links passam pelo
+ * `defaultUrlTransform` dele, que descarta protocolos fora de http/https/
+ * mailto — um `javascript:` não vira link vivo.
+ */
+function AssistantAnswer({ text }: { text: string }) {
+  return (
+    <div className="[&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_pre>code]:bg-transparent [&_pre>code]:p-0">
+      {/* `String` porque o react-markdown lança se `children` não for texto:
+          uma resposta fora do contrato vira texto visível, não tela vazia. */}
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+        {String(text ?? "")}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
 function ChatModal({ onClose }: { onClose: () => void }) {
   const [msgs, setMsgs] = useState([
     { from: "bot", text: "Olá! Sou o assistente virtual do PSI-IFB. Como posso te ajudar hoje? 👋" }
@@ -474,7 +546,9 @@ function ChatModal({ onClose }: { onClose: () => void }) {
           {msgs.map((m, i) => (
             <div key={i} className={`flex ${m.from === "user" ? "justify-end" : "justify-start"}`}>
               <div className={`max-w-[80%] px-3.5 py-2.5 rounded-2xl text-sm leading-relaxed ${m.from === "user" ? "bg-[#2A7B3E] text-white rounded-br-sm" : "bg-[#E7F4EA] text-[#0D1E12] rounded-bl-sm"}`}>
-                {m.text}
+                {/* Só a resposta do agente é Markdown: o que o candidato digita
+                    aparece exatamente como ele escreveu. */}
+                {m.from === "user" ? m.text : <AssistantAnswer text={m.text} />}
               </div>
             </div>
           ))}

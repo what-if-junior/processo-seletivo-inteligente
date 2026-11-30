@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CandidateApp from "./CandidateApp";
@@ -8,10 +8,10 @@ type ChatCall = { body: Record<string, unknown> };
 
 /**
  * Substitui o `fetch` global: `/assistant/chat` devolve os `sessionId` na ordem
- * informada (o backend gera um quando o cliente não manda nenhum), qualquer
- * outra rota devolve 200 vazio.
+ * informada (o backend gera um quando o cliente não manda nenhum) e a `resposta`
+ * informada, qualquer outra rota devolve 200 vazio.
  */
-function stubApi(sessionIds: (string | undefined)[]) {
+function stubApi(sessionIds: (string | undefined)[], resposta = "ok") {
   const calls: ChatCall[] = [];
 
   vi.stubGlobal(
@@ -26,7 +26,7 @@ function stubApi(sessionIds: (string | undefined)[]) {
         calls.push({ body });
         return new Response(
           JSON.stringify({
-            resposta: "ok",
+            resposta,
             messageId: calls.length,
             sessionId: sessionIds[calls.length - 1],
           }),
@@ -40,15 +40,30 @@ function stubApi(sessionIds: (string | undefined)[]) {
   return calls;
 }
 
-async function openChatAndAsk(user: ReturnType<typeof userEvent.setup>) {
+async function openChatAndAsk(
+  user: ReturnType<typeof userEvent.setup>,
+  {
+    pergunta = "Como me inscrever?",
+    aguardar = "ok",
+  }: { pergunta?: string; aguardar?: string | RegExp } = {},
+) {
   await user.click(screen.getByRole("button", { name: /Ajuda/ }));
   await user.click(
     await screen.findByRole("button", { name: /Falar com o assistente/i }),
   );
   const input = await screen.findByPlaceholderText("Digite sua dúvida…");
-  await user.type(input, "Como me inscrever?");
+  await user.type(input, pergunta);
   await user.keyboard("{Enter}");
-  await screen.findByText("ok");
+  await screen.findByText(aguardar);
+}
+
+/** Bolha da mensagem que contém `texto` — para escopar asserções ao chat. */
+function bubbleOf(texto: HTMLElement): HTMLElement {
+  const bubble = texto.closest('div[class*="max-w-["]');
+  if (!(bubble instanceof HTMLElement)) {
+    throw new Error("bolha da mensagem não encontrada");
+  }
+  return bubble;
 }
 
 describe("CandidateApp chat session", () => {
@@ -90,5 +105,96 @@ describe("CandidateApp chat session", () => {
       undefined,
       "srv-uuid-1",
     ]);
+  });
+});
+
+describe("CandidateApp chat Markdown", () => {
+  beforeEach(() => {
+    vi.stubEnv("NEXT_PUBLIC_USE_MOCKS", "1");
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.sessionStorage.clear();
+  });
+
+  it("renders the assistant answer as Markdown, not as literal text", async () => {
+    stubApi(
+      ["srv-uuid-1"],
+      [
+        "**Como se inscrever**",
+        "",
+        "1. Abra o curso desejado",
+        "2. Toque em INSCREVER-SE",
+        "",
+        "Detalhes no [edital](https://ifb.edu.br/edital.pdf).",
+      ].join("\n"),
+    );
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChatAndAsk(user, { aguardar: "Como se inscrever" });
+
+    // O `**` virou elemento — é esta asserção que falha sem o renderizador.
+    expect(screen.getByText("Como se inscrever").tagName).toBe("STRONG");
+    expect(screen.queryByText(/\*\*/)).toBeNull();
+
+    const lista = screen.getByRole("list");
+    expect(within(lista).getAllByRole("listitem")).toHaveLength(2);
+
+    const link = screen.getByRole("link", { name: "edital" });
+    expect(link).toHaveAttribute("href", "https://ifb.edu.br/edital.pdf");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("renders GFM tables (remark-gfm wired up)", async () => {
+    stubApi(
+      ["srv-uuid-1"],
+      ["| Etapa | Data |", "| --- | --- |", "| Inscrição | 01/02 |"].join("\n"),
+    );
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChatAndAsk(user, { aguardar: "Etapa" });
+
+    const tabela = screen.getByRole("table");
+    expect(
+      within(tabela).getByRole("columnheader", { name: "Etapa" }),
+    ).toBeInTheDocument();
+    expect(
+      within(tabela).getByRole("cell", { name: "01/02" }),
+    ).toBeInTheDocument();
+  });
+
+  it("never turns raw HTML from the answer into elements", async () => {
+    stubApi(
+      ["srv-uuid-1"],
+      'Resposta <img src=x onerror="alert(1)"> com html cru',
+    );
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChatAndAsk(user, { aguardar: /com html cru/ });
+
+    // O react-markdown só renderiza HTML com `rehype-raw`, que não usamos: se
+    // alguém o adicionar, esta asserção passa a falhar.
+    const bolha = bubbleOf(screen.getByText(/com html cru/));
+    expect(bolha.querySelector("img")).toBeNull();
+    expect(bolha.querySelector("script")).toBeNull();
+    expect(within(bolha).queryByRole("img")).toBeNull();
+  });
+
+  it("keeps the candidate's own message literal", async () => {
+    stubApi(["srv-uuid-1"]);
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChatAndAsk(user, { pergunta: "**oi**" });
+
+    // Asteriscos digitados pelo candidato são asteriscos, não negrito.
+    expect(screen.getByText("**oi**")).toBeInTheDocument();
+    expect(screen.queryByText("oi")).toBeNull();
   });
 });
