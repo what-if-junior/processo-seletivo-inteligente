@@ -90,20 +90,65 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
 
+      # Without this, an unset secret expands to nothing and the next step runs
+      # `ssh @` with an empty user and host: ssh prints its usage text and exits
+      # 255, tar dies with SIGPIPE, and the real cause is invisible.
+      - name: Verify deploy secrets are configured
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+        run: |
+          missing=()
+          # Indirect expansion tests emptiness without ever printing the value.
+          for name in VPS_SSH_KEY VPS_USER VPS_HOST VPS_APP_DIR; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing or empty repository secrets: ${missing[*]}"
+            echo "Add them at Settings -> Secrets and variables -> Actions -> Secrets tab,"
+            echo "at REPOSITORY scope. Values created on the *Variables* tab are not"
+            echo "readable through secrets.*, and environment-scoped secrets are invisible"
+            echo "to a job with no 'environment:' key. Names are case-sensitive."
+            exit 1
+          fi
+          echo "all four deploy secrets are present"
+
       # Only versioned files CI owns. tar extraction overwrites members and
       # never deletes: .env, backups/ and the postgres volume are untouched.
       - name: Sync compose files, migrations and scripts to the VPS
         run: |
+          # pipefail so a failing ssh surfaces instead of only tar's SIGPIPE death;
+          # BatchMode so a rejected key fails fast instead of blocking on a prompt.
+          set -o pipefail
           tar -czf - docker-compose.yaml docker-compose.prod.yaml database scripts \
-            | ssh -o StrictHostKeyChecking=accept-new ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
+            | ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+                "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
                 "cd '${{ secrets.VPS_APP_DIR }}' && tar -xzf -"
 
       - name: Backup, migrate, health-gated recreate with rollback
         run: |
-          ssh -o StrictHostKeyChecking=accept-new ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} bash -s << 'REMOTE'
+          # Stage the script as a FILE rather than piping it into `bash -s`.
+          # A script delivered on stdin is shared with every child process, and
+          # `docker compose exec -T` attaches stdin — so the first exec reads the
+          # remainder of the script out of the pipe. bash then sees EOF and exits
+          # with the status of the last command it ran, which is 0. That is how
+          # this step was GREEN while doing nothing past 2/8.
+          ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+              "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
+              "cat > /tmp/psi-deploy.sh" << 'REMOTE'
           set -euo pipefail
 
+          # `cd ""` succeeds and stays in $HOME, so a wrong VPS_APP_DIR would
+          # quietly run every step below against an empty directory.
           cd "${{ secrets.VPS_APP_DIR }}"
+          if [ ! -f docker-compose.yaml ] || [ ! -f .env ]; then
+            echo "FATAL: $(pwd) is not the app directory (no docker-compose.yaml / .env)."
+            echo "       Fix secrets.VPS_APP_DIR, which must be the absolute path"
+            echo "       holding your .env and compose files."
+            exit 1
+          fi
 
           COMPOSE=(docker compose -p processo-seletivo-inteligente \
             -f docker-compose.yaml -f docker-compose.prod.yaml)
@@ -134,10 +179,19 @@ jobs:
           echo "== 2/8 preflight: postgres is up (it is never touched by this script)"
           "${COMPOSE[@]}" ps --status running --services | grep -qx postgres \
             || { echo "FATAL: postgres is not running. This script never starts it."; exit 1; }
-          PGUSER=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_USER | tr -d '\r')
-          PGDB=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_DB | tr -d '\r')
-          [ -n "$PGUSER" ] && [ -n "$PGDB" ] \
-            || { echo "FATAL: could not read POSTGRES_USER/POSTGRES_DB from the container"; exit 1; }
+          # `|| true` so a failed read reaches the guard below. Under `set -e`,
+          # `VAR=$(failing-cmd)` exits on the spot, which would kill the script
+          # silently and make the FATAL message below unreachable.
+          PGUSER=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_USER | tr -d '\r' || true)
+          PGDB=$("${COMPOSE[@]}" exec -T postgres printenv POSTGRES_DB | tr -d '\r' || true)
+          if [ -z "$PGUSER" ] || [ -z "$PGDB" ]; then
+            echo "FATAL: could not read POSTGRES_USER/POSTGRES_DB from the postgres container."
+            echo "       The postgres image sets these at first init; without them the"
+            echo "       database name and role the app must use are unpredictable."
+            echo "       See which names the container actually has (names only, no values):"
+            echo "         ${COMPOSE[*]} exec -T postgres printenv | grep -oE '^POSTGRES_[A-Z_]*='"
+            exit 1
+          fi
           "${COMPOSE[@]}" exec -T postgres pg_isready -U "$PGUSER" -d "$PGDB" >/dev/null \
             || { echo "FATAL: postgres is not accepting connections"; exit 1; }
 
@@ -152,7 +206,13 @@ jobs:
           echo "== 4/8 pre-deploy backup"
           mkdir -p backups
           dump="backups/pre_deploy_$(date +%F_%H%M%S).dump"
-          "${COMPOSE[@]}" exec -T postgres pg_dump -Fc -U "$PGUSER" -d "$PGDB" > "$dump"
+          # Explicit failure check, and the partial file is removed: a truncated
+          # dump is still non-empty, so the `-s` test alone would keep it.
+          if ! "${COMPOSE[@]}" exec -T postgres pg_dump -Fc -U "$PGUSER" -d "$PGDB" > "$dump"; then
+            echo "FATAL: pg_dump failed (see the error above). Removing $dump."
+            rm -f "$dump"
+            exit 1
+          fi
           [ -s "$dump" ] || { echo "FATAL: backup $dump is empty"; exit 1; }
           echo "  wrote $dump ($(du -h "$dump" | cut -f1))"
           LC_ALL=C ls -1t backups/pre_deploy_*.dump | tail -n +8 | xargs -r rm --
@@ -169,8 +229,16 @@ jobs:
           ledger=$("${COMPOSE[@]}" exec -T postgres psql -tA -U "$PGUSER" -d "$PGDB" \
             -c "SELECT count(*) FROM public.schema_migrations;" 2>/dev/null || echo 0)
           tables=$("${COMPOSE[@]}" exec -T postgres psql -tA -U "$PGUSER" -d "$PGDB" \
-            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public';")
-          if [ "${ledger:-0}" -eq 0 ] && [ "${tables:-0}" -gt 0 ]; then
+            -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public';" \
+            2>/dev/null || true)
+          # Both must be numbers; otherwise we cannot decide, and guessing would
+          # either skip migrations or re-run a non-idempotent file.
+          if ! [[ "${ledger:-x}" =~ ^[0-9]+$ && "${tables:-x}" =~ ^[0-9]+$ ]]; then
+            echo "FATAL: could not query the database (ledger='${ledger:-}' tables='${tables:-}')."
+            echo "       Aborting rather than guessing whether migrations are applied."
+            exit 1
+          fi
+          if [ "$ledger" -eq 0 ] && [ "$tables" -gt 0 ]; then
             echo "FATAL: this database has $tables tables in schema 'public' but the"
             echo "       migration ledger is empty. database/01_schemas.sql is NOT"
             echo "       idempotent, so applying it onto live data would fail midway."
@@ -256,3 +324,10 @@ jobs:
           docker image prune -f
           "${COMPOSE[@]}" ps
           REMOTE
+
+          # Run it with stdin detached from the script, then clean up. `;` not
+          # `&&` so the temp file is removed even on failure, and the captured
+          # status is re-exited so a failing deploy still fails the job.
+          ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+              "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
+              'bash /tmp/psi-deploy.sh </dev/null; rc=$?; rm -f /tmp/psi-deploy.sh; exit $rc'
