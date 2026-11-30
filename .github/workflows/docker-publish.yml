@@ -7,7 +7,7 @@ name: Build, Push and Deploy to Vultr
 on:
   push:
     branches:
-      - db/extra-schemas
+      - main
   workflow_dispatch:
 
 jobs:
