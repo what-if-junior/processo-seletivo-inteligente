@@ -569,6 +569,52 @@
           "name": "Personal"
         }
       }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH deleted AS (\n  DELETE FROM public.psi_knowledge_base\n  WHERE metadata->>'source_id' = $1\n  RETURNING id\n)\nSELECT count(*)::int AS deleted_chunks FROM deleted;",
+        "options": {
+          "queryReplacement": "={{ $json.source_id }}"
+        }
+      },
+      "id": "c35e50f8-d8f5-478d-a9b1-23c83a0d4599",
+      "name": "Delete Old Chunks (Files)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [
+        1340,
+        240
+      ],
+      "typeVersion": 2.6,
+      "credentials": {
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH deleted AS (\n  DELETE FROM public.psi_knowledge_base\n  WHERE metadata->>'source_id' = $1\n  RETURNING id\n)\nSELECT count(*)::int AS deleted_chunks FROM deleted;",
+        "options": {
+          "queryReplacement": "={{ $json.source_id }}"
+        }
+      },
+      "id": "b17b7a6b-5aa8-4993-9aa7-fdfe0b2edc7e",
+      "name": "Delete Old Chunks (JSON)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [
+        1340,
+        840
+      ],
+      "typeVersion": 2.6,
+      "credentials": {
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
+        }
+      }
     }
   ],
   "connections": {
@@ -645,7 +691,7 @@
       "main": [
         [
           {
-            "node": "Restore Binary & Metadata",
+            "node": "Delete Old Chunks (Files)",
             "type": "main",
             "index": 0
           }
@@ -689,7 +735,7 @@
       "main": [
         [
           {
-            "node": "Restore JSON Payload",
+            "node": "Delete Old Chunks (JSON)",
             "type": "main",
             "index": 0
           }
@@ -810,6 +856,28 @@
         [
           {
             "node": "Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Old Chunks (Files)": {
+      "main": [
+        [
+          {
+            "node": "Restore Binary & Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Old Chunks (JSON)": {
+      "main": [
+        [
+          {
+            "node": "Restore JSON Payload",
             "type": "main",
             "index": 0
           }
