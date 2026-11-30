@@ -8,6 +8,8 @@ import {
   StatusCandidatura,
   TermosModo,
   MetodoSelecao,
+  TipoEtapaCronograma,
+  EtapaStatusOverride,
 } from '@repo/types';
 import { AssistantService } from './assistant.service';
 import { AssistantInteracao } from './entities/assistant-interacao.entity';
@@ -218,6 +220,7 @@ describe('AssistantService', () => {
             email: null,
             cidade: null,
             candidaturasAtivas: [],
+            contextoInscricoes: [],
           }),
         }),
       );
@@ -268,7 +271,9 @@ describe('AssistantService', () => {
       });
       expect(candidaturaRepo.find).toHaveBeenCalledWith({
         where: { id_usuario: 42 },
-        relations: { oferta: { edital: true } },
+        relations: {
+          oferta: { edital: true, curso: true, campus: true },
+        },
       });
 
       const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
@@ -284,6 +289,78 @@ describe('AssistantService', () => {
       expect(interacaoRepo.save).toHaveBeenCalledWith(
         expect.objectContaining({ id_usuario: 42 }),
       );
+    });
+
+    it('#2c authenticated: sends canonical next-step facts as contextoInscricoes', async () => {
+      mockN8nConfig();
+      jwtService.verify.mockReturnValue({ sub: 42, email: 'a@b.c' });
+      userRepo.findOne.mockResolvedValue({
+        id: 42,
+        email: 'a@b.c',
+        enderecos: [{ cidade: 'Brasília' }],
+      });
+      candidaturaRepo.find.mockResolvedValue([
+        {
+          id: 7,
+          id_edital: 10,
+          protocolo: 'PSI-2026-0007',
+          status: StatusCandidatura.APROVADO,
+          data_inscricao: '2026-01-10',
+          tipo_vaga: 'AC',
+          oferta: {
+            id: 3,
+            edital: { id: 10, numero_ano: '001/2026' },
+            curso: { nome: 'Técnico em Hotelaria' },
+            campus: { nome: 'Campus Planaltina' },
+          },
+        },
+        {
+          // Terminal: fora do contexto (só o funil ativo entra).
+          id: 8,
+          id_edital: 10,
+          status: StatusCandidatura.REPROVADO,
+          oferta: { edital: { id: 10, numero_ano: '001/2026' } },
+        },
+      ]);
+      // Datas no futuro distante: mantêm `proxima etapa` determinístico
+      // independentemente do relógio da máquina.
+      etapaRepo.find.mockResolvedValue([
+        {
+          id: 1,
+          tipo: TipoEtapaCronograma.MATRICULA,
+          nome_exibido: 'Matrícula',
+          data_inicio: new Date('2099-02-01T00:00:00'),
+          data_fim: new Date('2099-02-10T23:59:00'),
+          ordem: 1,
+          override: EtapaStatusOverride.AUTOMATICO,
+        },
+      ]);
+      fetchSpy.mockResolvedValue(
+        makeOkResponse({ output: 'ok', sources: null, sentiment: null }),
+      );
+
+      await service.chat(
+        { chatInput: 'quais são os meus próximos passos?' },
+        'Bearer tok',
+      );
+
+      const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
+      expect(body.candidaturasAtivas).toEqual(['001/2026']);
+      expect(body.contextoInscricoes).toHaveLength(1);
+      const [ctx] = body.contextoInscricoes;
+      expect(ctx).toMatchObject({
+        id: 7,
+        protocolo: 'PSI-2026-0007',
+        status: StatusCandidatura.APROVADO,
+        status_label: 'aprovado',
+        edital: { id: 10, numero_ano: '001/2026' },
+        // O caminho do assistente não carrega o checklist (ciclo de módulos).
+        documentos: null,
+      });
+      expect(ctx.cronograma.janelas.map((j: { nome: string }) => j.nome)).toEqual([
+        'Matrícula',
+      ]);
+      expect(ctx.proximos_passos.join(' ')).toContain('Matrícula');
     });
 
     it('#2b without sessionId: mints one id and reuses it in n8n payload, audit row and response', async () => {

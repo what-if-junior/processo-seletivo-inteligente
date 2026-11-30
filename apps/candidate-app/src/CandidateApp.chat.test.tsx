@@ -198,3 +198,142 @@ describe("CandidateApp chat Markdown", () => {
     expect(screen.queryByText("oi")).toBeNull();
   });
 });
+
+const PERGUNTA_VIGENTES = "Quais são os próximos passos da minha inscrição?";
+
+/**
+ * `fetch` com a rota do read model de inscrições instrumentada. `resposta` é o
+ * corpo de sucesso; `status` permite exercitar o caminho de não autenticado.
+ */
+function stubInscricoes({
+  status = 200,
+  resposta = "**Inscrição 001/2026** — nada pendente.",
+}: { status?: number; resposta?: string } = {}) {
+  const calls: string[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/config")) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (url.endsWith("/me/inscricoes/vigentes")) {
+        calls.push(url);
+        if (status !== 200) {
+          return new Response(JSON.stringify({ message: "não autenticado" }), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ resposta, inscricoes: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }),
+  );
+
+  return calls;
+}
+
+async function openChat(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: /Ajuda/ }));
+  await user.click(
+    await screen.findByRole("button", { name: /Falar com o assistente/i }),
+  );
+  return screen.findByPlaceholderText("Digite sua dúvida…");
+}
+
+describe("CandidateApp chat personal quick action", () => {
+  beforeEach(() => {
+    vi.stubEnv("NEXT_PUBLIC_USE_MOCKS", "1");
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.sessionStorage.clear();
+  });
+
+  it("answers from /me/inscricoes/vigentes instead of the assistant agent", async () => {
+    const calls = stubInscricoes();
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChat(user);
+
+    const acao = await screen.findByRole("button", { name: PERGUNTA_VIGENTES });
+    await user.click(acao);
+
+    // O texto vem do read model canônico — o agente (e o n8n) ficam de fora.
+    expect(await screen.findByText("Inscrição 001/2026")).toBeInTheDocument();
+    expect(calls).toHaveLength(1);
+
+    // A pergunta aparece como mensagem do candidato, como nas FAQs.
+    const pergunta = screen.getByText(PERGUNTA_VIGENTES);
+    expect(pergunta.closest('div[class*="justify-end"]')).not.toBeNull();
+  });
+
+  it("renders the endpoint answer as Markdown", async () => {
+    stubInscricoes({
+      resposta: "**Próximos passos**\n\n- Envie o RG\n- Acompanhe o cronograma",
+    });
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChat(user);
+    await user.click(
+      await screen.findByRole("button", { name: PERGUNTA_VIGENTES }),
+    );
+
+    expect((await screen.findByText("Próximos passos")).tagName).toBe("STRONG");
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("asks the candidate to log in when the endpoint answers 401", async () => {
+    stubInscricoes({ status: 401 });
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChat(user);
+    await user.click(
+      await screen.findByRole("button", { name: PERGUNTA_VIGENTES }),
+    );
+
+    // 401 é "entre na conta", não "tente de novo": a ação é outra.
+    expect(await screen.findByText(/precisa entrar na sua conta/)).toBeInTheDocument();
+  });
+
+  it("degrades to a retry message on a transient failure", async () => {
+    stubInscricoes({ status: 500 });
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChat(user);
+    await user.click(
+      await screen.findByRole("button", { name: PERGUNTA_VIGENTES }),
+    );
+
+    expect(
+      await screen.findByText(/Não consegui consultar a sua inscrição agora/),
+    ).toBeInTheDocument();
+  });
+
+  it("hides the quick actions after the first message", async () => {
+    stubInscricoes();
+    const user = userEvent.setup();
+
+    render(<CandidateApp />);
+    await openChat(user);
+    await user.click(
+      await screen.findByRole("button", { name: PERGUNTA_VIGENTES }),
+    );
+    await screen.findByText("Inscrição 001/2026");
+
+    expect(
+      screen.queryByRole("button", { name: PERGUNTA_VIGENTES }),
+    ).toBeNull();
+  });
+});

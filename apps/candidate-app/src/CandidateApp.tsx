@@ -13,7 +13,7 @@ import {
 import ReactMarkdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { login, logout, loginPayloadFromIdentifier, register } from "./lib/auth"
-import { apiFetch, getAccessToken, getChatSessionId, setChatSessionId } from "./lib/api"
+import { ApiError, apiFetch, getAccessToken, getChatSessionId, setChatSessionId } from "./lib/api"
 import { useDocumentos, useInscricoes, useOfertas, useProfile } from "./lib/hooks"
 import {
   tipoVagaFromWizard,
@@ -417,6 +417,13 @@ function BottomNav({ active, onChange }: { active: NavTab; onChange: (t: NavTab)
 // ─── Chat Modal ───────────────────────────────────────────────────────────────
 const FAQS = ["Como me inscrever?", "Onde enviar documentos?", "Como funciona o sorteio?", "Qual é o prazo?"]
 
+/**
+ * Ação pessoal do chat. Não passa pelo n8n de propósito: a resposta vem do
+ * read model canônico (`GET /me/inscricoes/vigentes`), então continua correta
+ * quando o agente está fora do ar ou não recebe o contexto do candidato.
+ */
+const PERGUNTA_PROXIMOS_PASSOS = "Quais são os próximos passos da minha inscrição?"
+
 const MD_HEADING = "font-bold text-[15px] mt-2 mb-1 leading-snug"
 const MD_LIST = "my-1 pl-5 space-y-0.5 marker:text-[#4E6859]"
 const MD_LINK = "underline text-[#2A7B3E] font-medium break-words"
@@ -521,6 +528,31 @@ function ChatModal({ onClose }: { onClose: () => void }) {
     }
   }
 
+  /**
+   * Resposta determinística sobre a inscrição do próprio candidato. Chama o
+   * endpoint direto em vez de `/assistant/chat` para que o texto venha do read
+   * model canônico, sem depender do agente nem do contexto que o n8n repassa.
+   */
+  async function consultarProximosPassos() {
+    if (loading) return
+    setMsgs(m => [...m, { from: "user", text: PERGUNTA_PROXIMOS_PASSOS }])
+    setInput("")
+    setLoading(true)
+    try {
+      const data = await apiFetch<{ resposta: string }>("/me/inscricoes/vigentes")
+      setMsgs(m => [...m, { from: "bot", text: data.resposta }])
+    } catch (err) {
+      setMsgs(m => [...m, {
+        from: "bot",
+        text: err instanceof ApiError && err.status === 401
+          ? "Para eu consultar a sua inscrição você precisa entrar na sua conta. Toque em **Entrar** e me pergunte de novo."
+          : "Não consegui consultar a sua inscrição agora. Tente novamente em instantes.",
+      }])
+    } finally {
+      setLoading(false)
+    }
+  }
+
   return (
     <div className="absolute inset-0 z-50 flex flex-col bg-black/50">
       <div className="flex-1" onClick={onClose} />
@@ -556,7 +588,13 @@ function ChatModal({ onClose }: { onClose: () => void }) {
           {/* Quick actions */}
           {msgs.length === 1 && (
             <div className="flex flex-col gap-2 mt-1">
-              <p className="text-xs text-[#4E6859] font-medium">Perguntas frequentes:</p>
+              {/* Ação pessoal: não passa pelo agente e funciona sem o n8n. */}
+              <p className="text-xs text-[#4E6859] font-medium">Sobre a sua inscrição:</p>
+              <button onClick={consultarProximosPassos} disabled={loading}
+                className="text-left px-3.5 py-2 rounded-xl border-2 border-[#2A7B3E] bg-[#E7F4EA] text-sm text-[#2A7B3E] font-semibold hover:bg-[#D1E8D7] transition-colors focus-visible:outline-2 focus-visible:outline-[#2A7B3E] disabled:opacity-60">
+                {PERGUNTA_PROXIMOS_PASSOS}
+              </button>
+              <p className="text-xs text-[#4E6859] font-medium mt-1">Perguntas frequentes:</p>
               {FAQS.map(q => (
                 <button key={q} onClick={() => send(q)}
                   className="text-left px-3.5 py-2 rounded-xl border-2 border-[#D1E8D7] text-sm text-[#2A7B3E] font-medium hover:bg-[#E7F4EA] transition-colors focus-visible:outline-2 focus-visible:outline-[#2A7B3E]">

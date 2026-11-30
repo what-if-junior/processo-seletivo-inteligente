@@ -1,12 +1,12 @@
 import { StatusCandidatura } from '@repo/types';
+import { STATUS_FUNIL_ATIVO } from '../candidaturas/candidatura-status.util';
 
-/** Candidaturas that still participate in the edital funnel (notify cohort). */
-export const STATUS_COORTE_ATIVA: StatusCandidatura[] = [
-  StatusCandidatura.INSCRICAO_RECEBIDA,
-  StatusCandidatura.PRE_SELECIONADO,
-  StatusCandidatura.ANALISE_DOCUMENTAL,
-  StatusCandidatura.APROVADO,
-];
+/**
+ * Candidaturas that still participate in the edital funnel (notify cohort).
+ * Same definition as the assistant's chat context — sourced from
+ * `STATUS_FUNIL_ATIVO` so the two cannot drift apart.
+ */
+export const STATUS_COORTE_ATIVA: StatusCandidatura[] = [...STATUS_FUNIL_ATIVO];
 
 /** Cohort for matrícula due reminders (approved / pré-selecionados). */
 export const STATUS_COORTE_MATRICULA: StatusCandidatura[] = [

@@ -294,6 +294,36 @@ Adding it means configuring the retriever's metadata filter (or querying
 filters cheap. The agent's system message already asks it to cite `source_name`
 and `source_url` when the retrieved chunk carries them.
 
+### Personal context (`contextoInscricoes`)
+
+Because retrieval is global, per-candidate facts can never be answered *from the
+index* — that is the whole reason they are injected per request instead.
+`AssistantService.chat` sends a `contextoInscricoes` array next to `chatInput`
+with the canonical facts of the caller's own active candidaturas (status,
+cronograma windows, next steps). It is the same read model as
+`GET /me/inscricoes/vigentes`, built by the shared
+`candidaturas/inscricao-vigente.util`. The agent's system message interpolates it:
+
+```
+Contexto atual das inscrições: {{ JSON.stringify($json.contextoInscricoes || ($json.body && $json.body.contextoInscricoes) || null) }}
+```
+
+`When chat message received` builds its output from known fields (`chatInput`,
+`sessionId`, `action`, `files`), so a custom body field is **not guaranteed** to
+reach the agent. The expression is written defensively for exactly that case: it
+reads both `$json.contextoInscricoes` and `$json.body.contextoInscricoes`, and
+falls back to `null` rather than throwing. The feature does not depend on it —
+the app's quick action calls `GET /me/inscricoes/vigentes` directly, so the
+answer still works if the field is dropped or n8n is down. Document pendencies
+appear only in that endpoint's payload; the assistant's copy omits them on
+purpose, since importing `DocumentosModule` into `AssistantModule` would close a
+module cycle (`Assistant → Candidaturas → Documentos → Cronograma → Assistant`).
+
+The system message is now an n8n **expression** (note the leading `=`), so this
+file must be re-imported for it to take effect. On an instance still running the
+previous export the agent keeps the static prompt and ignores the field — which
+degrades to the general KB answer, not to an error.
+
 The response must reach the backend as `{ "output": "<text>" }` at the top
 level. Wrapping the agent's answer under another key (e.g. `assistant_reply`)
 makes `AssistantService` fall back to the Hub FAQ instead of the RAG answer.

@@ -29,17 +29,24 @@ import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { User } from '../user/entities/user.entity';
 import { HubService } from '../hub/hub.service';
 import { CronogramaEtapa } from '../cronograma/entities/cronograma-etapa.entity';
+import { STATUS_FUNIL_ATIVO } from '../candidaturas/candidatura-status.util';
+import {
+  EtapaVigencia,
+  InscricaoVigente,
+  montarInscricaoVigente,
+} from '../candidaturas/inscricao-vigente.util';
 
 /** Limite de áudio aceito pelo assistente: 25MB em bytes. */
 const AUDIO_MAX_BYTES = 26_214_400;
 
-/** Status de candidatura considerados "ativos" para contexto do chat. */
-const STATUS_CANDIDATURA_ATIVOS = new Set<StatusCandidatura>([
-  StatusCandidatura.INSCRICAO_RECEBIDA,
-  StatusCandidatura.PRE_SELECIONADO,
-  StatusCandidatura.ANALISE_DOCUMENTAL,
-  StatusCandidatura.APROVADO,
-]);
+/**
+ * Status de candidatura considerados "ativos" para contexto do chat.
+ * Definidos em `candidatura-status.util` — antes eram um Set local duplicado
+ * (idêntico) ao `STATUS_COORTE_ATIVA` de notificações.
+ */
+const STATUS_CANDIDATURA_ATIVOS = new Set<StatusCandidatura>(
+  STATUS_FUNIL_ATIVO,
+);
 
 /** Mensagem genérica usada quando nenhuma FAQ casa com a pergunta. */
 const FALLBACK_MENSAGEM =
@@ -233,6 +240,7 @@ export class AssistantService {
     let email: string | null = null;
     let cidade: string | null = null;
     let candidaturasAtivas: string[] = [];
+    let contextoInscricoes: InscricaoVigente[] = [];
     let idUsuario: number | null = null;
 
     if (bearerToken) {
@@ -254,11 +262,18 @@ export class AssistantService {
 
             const candidaturas = await this.candidaturaRepo.find({
               where: { id_usuario: sub },
-              relations: { oferta: { edital: true } },
+              relations: {
+                oferta: { edital: true, curso: true, campus: true },
+              },
             });
-            candidaturasAtivas = candidaturas
-              .filter((c) => STATUS_CANDIDATURA_ATIVOS.has(c.status))
-              .map((c) => c.oferta?.edital?.numero_ano ?? String(c.id_edital));
+            // Candidaturas que ainda percorrem o funil (inclui `aprovado`).
+            const ativas = candidaturas.filter((c) =>
+              STATUS_CANDIDATURA_ATIVOS.has(c.status),
+            );
+            candidaturasAtivas = ativas.map(
+              (c) => c.oferta?.edital?.numero_ano ?? String(c.id_edital),
+            );
+            contextoInscricoes = await this.montarContextoInscricoes(ativas);
           }
         }
       } catch {
@@ -282,6 +297,7 @@ export class AssistantService {
       email,
       cidade,
       candidaturasAtivas,
+      contextoInscricoes,
       audio,
     );
 
@@ -1101,6 +1117,7 @@ export class AssistantService {
     email: string | null,
     cidade: string | null,
     candidaturasAtivas: string[],
+    contextoInscricoes: InscricaoVigente[],
     audio?: string,
   ): Promise<N8nChatResult | null> {
     const chatUrl = this.configService.get<string>('N8N_CHAT_URL')?.trim();
@@ -1120,6 +1137,7 @@ export class AssistantService {
         email,
         cidade,
         candidaturasAtivas,
+        contextoInscricoes,
       }),
     });
 
@@ -1127,6 +1145,40 @@ export class AssistantService {
       return null;
     }
     return (result.json ?? null) as N8nChatResult | null;
+  }
+
+  /**
+   * Fatos canônicos das inscrições vigentes, para o payload do n8n.
+   *
+   * Monta o mesmo read model de `GET /me/inscricoes/vigentes` — via a mesma
+   * util pura —, mas **sem** o checklist de documentos: `DocumentosService` vive
+   * em `DocumentosModule`, e importá-lo aqui fecharia um ciclo de módulos
+   * (Assistant → Candidaturas → Documentos → Cronograma → Assistant). O
+   * candidato consulta os pendentes pelo endpoint; para o agente vão status e
+   * janelas do cronograma.
+   *
+   * Nada aqui pode ir para o índice RAG: a busca é global (topK sem filtro de
+   * usuário), então dado pessoal só trafega por requisição.
+   */
+  private async montarContextoInscricoes(
+    candidaturas: Candidatura[],
+  ): Promise<InscricaoVigente[]> {
+    const etapasCache = new Map<number, EtapaVigencia[]>();
+    const contexto: InscricaoVigente[] = [];
+    for (const candidatura of candidaturas) {
+      let etapas = etapasCache.get(candidatura.id_edital);
+      if (!etapas) {
+        etapas = await this.etapaRepo.find({
+          where: { id_edital: candidatura.id_edital },
+          order: { ordem: 'ASC', id: 'ASC' },
+        });
+        etapasCache.set(candidatura.id_edital, etapas);
+      }
+      contexto.push(
+        montarInscricaoVigente({ candidatura, etapas, checklist: null }),
+      );
+    }
+    return contexto;
   }
 
   /**
