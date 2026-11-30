@@ -437,4 +437,7 @@ Enums persistidos: ver `packages/types/src/db-enums.ts` (valores idênticos a `0
 
 `05_seeds_extras.sql` garante singleton `ConfiguracaoGlobal` (SM referência). Lista de faixas inicia vazia (regra B).
 
-> Init scripts só rodam em volume vazio: use `docker compose down -v` ao mudar SQL.
+> Init scripts só rodam em volume vazio. Para mudar o schema **não** recrie o
+> volume: adicione um `database/NN_*.sql` e aplique com `npm run db:migrate`
+> (ledger `public.schema_migrations`). `docker compose down -v` apaga o banco —
+> só faz sentido em ambiente local, para começar do zero.
