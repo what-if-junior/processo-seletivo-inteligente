@@ -18,6 +18,7 @@ import { N8nConfigCheckService } from './n8n-config-check.service';
 import { Edital } from '../editais/entities/edital.entity';
 import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
+import { CronogramaEtapa } from '../cronograma/entities/cronograma-etapa.entity';
 import { User } from '../user/entities/user.entity';
 import { HubService } from '../hub/hub.service';
 
@@ -48,11 +49,19 @@ describe('AssistantService', () => {
     create: jest.fn((x) => x),
     save: jest.fn(async (x) => ({ id: 1, ...x })),
     find: jest.fn(),
+    update: jest.fn(),
     query: jest.fn(),
   };
 
   const editalRepo = {
     findOne: jest.fn(),
+    find: jest.fn(),
+  };
+
+  const etapaRepo = {
+    // O TypeORM devolve sempre um array; sem default o `map` do cronograma
+    // quebraria nos testes que não exercitam o cronograma.
+    find: jest.fn().mockResolvedValue([]),
   };
 
   const editalArquivoQb = {
@@ -131,6 +140,7 @@ describe('AssistantService', () => {
         },
         { provide: getRepositoryToken(Candidatura), useValue: candidaturaRepo },
         { provide: getRepositoryToken(User), useValue: userRepo },
+        { provide: getRepositoryToken(CronogramaEtapa), useValue: etapaRepo },
         { provide: JwtService, useValue: jwtService },
         { provide: ConfigService, useValue: configService },
         { provide: HubService, useValue: hubService },
@@ -414,6 +424,204 @@ describe('AssistantService', () => {
         status: 'pendente',
         source_id: 'edital-001-2026',
       });
+    });
+
+    it('#9c best-effort swallows a queue failure so the caller keeps working', async () => {
+      ingestaoRepo.save.mockRejectedValueOnce(new Error('banco fora do ar'));
+
+      await expect(
+        service.enqueueIngestaoBestEffort(5, 'insert', 'edital-001-2026'),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('requeueIngestoes', () => {
+    it('#21 flips erro rows back to pendente and clears erro/enviado_em', async () => {
+      ingestaoRepo.update.mockResolvedValue({ affected: 3 });
+
+      const result = await service.requeueIngestoes();
+
+      expect(ingestaoRepo.update).toHaveBeenCalledWith(
+        { status: 'erro' },
+        { status: 'pendente', erro: null, enviado_em: null },
+      );
+      expect(result).toEqual({ requeueados: 3 });
+    });
+
+    it('#21b restricts to the given ids', async () => {
+      ingestaoRepo.update.mockResolvedValue({ affected: 1 });
+
+      const result = await service.requeueIngestoes([12, 13]);
+
+      expect(ingestaoRepo.update).toHaveBeenCalledWith(
+        // O filtro de status nunca é dispensado: `enviado` não volta para a fila.
+        expect.objectContaining({ status: 'erro' }),
+        { status: 'pendente', erro: null, enviado_em: null },
+      );
+      const where = ingestaoRepo.update.mock.calls[0][0] as {
+        id: { _value: number[] };
+      };
+      expect(where.id._value).toEqual([12, 13]);
+      expect(result).toEqual({ requeueados: 1 });
+    });
+
+    it('#21c an empty id list means every erro row', async () => {
+      ingestaoRepo.update.mockResolvedValue({ affected: 2 });
+
+      await service.requeueIngestoes([]);
+
+      expect(ingestaoRepo.update).toHaveBeenCalledWith(
+        { status: 'erro' },
+        { status: 'pendente', erro: null, enviado_em: null },
+      );
+    });
+  });
+
+  describe('enqueueReindexEditais', () => {
+    it('#22 enqueues one insert per edital, with the derived source_id', async () => {
+      editalRepo.find.mockResolvedValue([
+        { id: 10, numero_ano: '001/2026' },
+        { id: 11, numero_ano: '002/2026' },
+      ]);
+      ingestaoRepo.find.mockResolvedValue([]);
+
+      const result = await service.enqueueReindexEditais();
+
+      expect(ingestaoRepo.create).toHaveBeenCalledWith({
+        id_edital: 10,
+        operacao: 'insert',
+        status: 'pendente',
+        source_id: 'edital-001-2026',
+      });
+      expect(ingestaoRepo.create).toHaveBeenCalledWith({
+        id_edital: 11,
+        operacao: 'insert',
+        status: 'pendente',
+        source_id: 'edital-002-2026',
+      });
+      expect(result).toEqual({ enfileirados: 2, ignorados: 0 });
+    });
+
+    it('#22b skips editais that already have a pendente row', async () => {
+      editalRepo.find.mockResolvedValue([
+        { id: 10, numero_ano: '001/2026' },
+        { id: 11, numero_ano: '002/2026' },
+      ]);
+      ingestaoRepo.find.mockResolvedValue([{ id_edital: 11 }]);
+
+      const result = await service.enqueueReindexEditais();
+
+      expect(ingestaoRepo.create).toHaveBeenCalledTimes(1);
+      expect(ingestaoRepo.create).toHaveBeenCalledWith({
+        id_edital: 10,
+        operacao: 'insert',
+        status: 'pendente',
+        source_id: 'edital-001-2026',
+      });
+      expect(result).toEqual({ enfileirados: 1, ignorados: 1 });
+    });
+
+    it('#22c filters and caps the batch', async () => {
+      editalRepo.find.mockResolvedValue([]);
+      ingestaoRepo.find.mockResolvedValue([]);
+
+      await service.enqueueReindexEditais({ publicado: true, limite: 25 });
+
+      expect(editalRepo.find).toHaveBeenCalledWith({
+        where: { publicado: true },
+        order: { id: 'ASC' },
+        take: 25,
+      });
+    });
+  });
+
+  describe('listIndexedDocs', () => {
+    it('#23 filters by doc_type and drops rows without source_id', async () => {
+      ingestaoRepo.query.mockResolvedValue([
+        { source_id: 'pagina-inscricao', doc_type: 'pagina', hash: 'abc' },
+        { source_id: 'faq-3', doc_type: 'faq', hash: null },
+        { source_id: null, doc_type: 'curso', hash: 'def' },
+      ]);
+
+      const result = await service.listIndexedDocs(['pagina', 'faq', 'curso']);
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        expect.stringContaining(`metadata->>'doc_type' = ANY($1)`),
+        [['pagina', 'faq', 'curso']],
+      );
+      expect(result).toEqual([
+        { source_id: 'pagina-inscricao', doc_type: 'pagina', hash: 'abc' },
+        { source_id: 'faq-3', doc_type: 'faq', hash: null },
+      ]);
+    });
+  });
+
+  describe('ingestJsonDocument', () => {
+    function mockKbIngestConfig() {
+      configService.get.mockImplementation((key: string) => {
+        const map: Record<string, string | null> = {
+          N8N_BASE_URL: null,
+          N8N_CHAT_URL: null,
+          N8N_INGEST_URL: null,
+          N8N_KB_INGEST_URL: 'http://n8n.local/webhook/kb-ingest',
+          N8N_USER: 'n8n-user',
+          N8N_PASSWORD: 'n8n-pass',
+        };
+        return map[key] ?? null;
+      });
+    }
+
+    const doc = {
+      source_id: 'pagina-inscricao',
+      doc_type: 'pagina' as const,
+      title: 'Fazer a inscrição',
+      source_url: '/',
+      conteudo_hash: 'abc123',
+      content: 'Fazer a inscrição\n\nAbra o curso...',
+    };
+
+    it('#24 dedups by source_id, then posts the JSON with the hash', async () => {
+      mockKbIngestConfig();
+      fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
+
+      const erro = await service.ingestJsonDocument(doc);
+
+      expect(ingestaoRepo.query).toHaveBeenCalledWith(
+        expect.stringContaining(`metadata->>'source_id' = $1`),
+        ['pagina-inscricao'],
+      );
+      expect(ingestaoRepo.query.mock.invocationCallOrder[0]).toBeLessThan(
+        fetchSpy.mock.invocationCallOrder[0],
+      );
+      expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).toEqual({
+        source_id: 'pagina-inscricao',
+        title: 'Fazer a inscrição',
+        source_url: '/',
+        doc_type: 'pagina',
+        vigente: true,
+        conteudo_hash: 'abc123',
+        content: 'Fazer a inscrição\n\nAbra o curso...',
+      });
+      expect(erro).toBeNull();
+    });
+
+    it('#24b reports an error instead of throwing', async () => {
+      mockKbIngestConfig();
+      ingestaoRepo.query.mockRejectedValueOnce(new Error('sem conexão'));
+
+      const erro = await service.ingestJsonDocument(doc);
+
+      expect(erro).toContain('dedup:');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('#24c refuses to post when the webhook is unconfigured', async () => {
+      configService.get.mockReturnValue(null);
+
+      const erro = await service.ingestJsonDocument(doc);
+
+      expect(erro).toBe('N8N_KB_INGEST_URL não configurado');
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -732,7 +940,31 @@ describe('AssistantService', () => {
           source_id: 'edital-001-2026',
         },
       ]);
-      editalRepo.findOne.mockResolvedValue(fullEdital);
+      editalRepo.findOne.mockResolvedValue({
+        ...fullEdital,
+        ofertas: [
+          {
+            turno: 'NOTURNO',
+            vagas_totais: 40,
+            curso: {
+              nome: 'Técnico em Desenvolvimento de Sistemas',
+              eixo_tecnologico: 'Tecnologia da Informação',
+              area_conhecimento: 'Tecnologia da Informação',
+              requisito_escolaridade: 'Ensino Médio completo',
+            },
+            campus: { nome: 'Taguatinga' },
+          },
+        ],
+      });
+      etapaRepo.find.mockResolvedValue([
+        {
+          tipo: 'MATRICULA',
+          nome_exibido: 'Matrícula',
+          data_inicio: new Date('2026-02-01T00:00:00.000Z'),
+          data_fim: new Date('2026-02-10T00:00:00.000Z'),
+          descricao: null,
+        },
+      ]);
       editalArquivoQb.getMany.mockResolvedValue([]);
       fetchSpy.mockResolvedValue(makeOkResponse({ ok: true }));
 
@@ -758,6 +990,28 @@ describe('AssistantService', () => {
           link_oficial: 'https://example.com/edital.pdf',
           publicado: true,
           inscricoes_abertas: true,
+          // Ofertas e cronograma entram no documento: são as respostas de
+          // "quantas vagas?" e "quando é a matrícula?".
+          ofertas: [
+            {
+              curso: 'Técnico em Desenvolvimento de Sistemas',
+              eixo_tecnologico: 'Tecnologia da Informação',
+              area_conhecimento: 'Tecnologia da Informação',
+              requisito_escolaridade: 'Ensino Médio completo',
+              campus: 'Taguatinga',
+              turno: 'NOTURNO',
+              vagas_totais: 40,
+            },
+          ],
+          cronograma: [
+            {
+              tipo: 'MATRICULA',
+              nome_exibido: 'Matrícula',
+              data_inicio: '2026-02-01T00:00:00.000Z',
+              data_fim: '2026-02-10T00:00:00.000Z',
+              descricao: null,
+            },
+          ],
         },
       });
       expect(result.enviados).toBe(1);

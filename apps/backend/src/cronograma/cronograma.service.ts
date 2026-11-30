@@ -26,6 +26,7 @@ import {
   type JanelaInscricaoEfetiva,
 } from './cronograma-validation.util';
 import { NotificacoesService } from '../notificacoes/notificacoes.service';
+import { AssistantService, editalSourceId } from '../assistant/assistant.service';
 
 export type CronogramaListResponse = {
   etapas: CronogramaEtapa[];
@@ -52,7 +53,23 @@ export class CronogramaService {
     private readonly editalRepository: Repository<Edital>,
     @Inject(forwardRef(() => NotificacoesService))
     private readonly notificacoesService: NotificacoesService,
+    private readonly assistantService: AssistantService,
   ) {}
+
+  /**
+   * REQ-7.x: o cronograma compõe o documento de metadados do edital, então
+   * qualquer mutação de etapa deixa aquele documento desatualizado.
+   *
+   * Best-effort: o próprio `AssistantService` registra a falha e segue — uma
+   * fila indisponível não pode derrubar a edição do cronograma.
+   */
+  private async enqueueReingestaoEdital(edital: Edital): Promise<void> {
+    await this.assistantService.enqueueIngestaoBestEffort(
+      edital.id,
+      'insert',
+      editalSourceId(edital.numero_ano),
+    );
+  }
 
   private async requireEdital(editalId: number): Promise<Edital> {
     const edital = await this.editalRepository.findOne({
@@ -126,7 +143,7 @@ export class CronogramaService {
     editalId: number,
     dto: CreateCronogramaEtapaDto,
   ): Promise<CronogramaEtapaResponse> {
-    await this.requireEdital(editalId);
+    const edital = await this.requireEdital(editalId);
     if (!Object.values(TipoEtapaCronograma).includes(dto.tipo)) {
       throw new BadRequestException(`tipo inválido: ${dto.tipo}`);
     }
@@ -166,6 +183,7 @@ export class CronogramaService {
     });
     const saved = await this.etapaRepository.save(etapa);
     const response = await this.findOneGestao(editalId, saved.id);
+    await this.enqueueReingestaoEdital(edital);
     if (dto.notificar_candidatos) {
       const disparo = await this.notificacoesService.notifyCohortChange({
         id_edital: editalId,
@@ -189,7 +207,7 @@ export class CronogramaService {
     id: number,
     dto: UpdateCronogramaEtapaDto,
   ): Promise<CronogramaEtapaResponse> {
-    await this.requireEdital(editalId);
+    const edital = await this.requireEdital(editalId);
     const etapa = await this.etapaRepository.findOne({
       where: { id, id_edital: editalId },
     });
@@ -239,6 +257,7 @@ export class CronogramaService {
 
     await this.etapaRepository.save(etapa);
     const response = await this.findOneGestao(editalId, id);
+    await this.enqueueReingestaoEdital(edital);
     if (dto.notificar_candidatos) {
       const disparo = await this.notificacoesService.notifyCohortChange({
         id_edital: editalId,
@@ -262,7 +281,7 @@ export class CronogramaService {
     id: number,
     notificarCandidatos = false,
   ): Promise<{ notificacao_disparo?: CronogramaEtapaResponse['notificacao_disparo'] }> {
-    await this.requireEdital(editalId);
+    const edital = await this.requireEdital(editalId);
     const etapa = await this.etapaRepository.findOne({
       where: { id, id_edital: editalId },
     });
@@ -277,6 +296,7 @@ export class CronogramaService {
     if (!result.affected) {
       throw new NotFoundException(`Etapa ${id} não encontrada no edital ${editalId}`);
     }
+    await this.enqueueReingestaoEdital(edital);
     if (!notificarCandidatos) return {};
     const disparo = await this.notificacoesService.notifyCohortChange({
       id_edital: editalId,
@@ -299,7 +319,7 @@ export class CronogramaService {
     editalId: number,
     ids: number[],
   ): Promise<CronogramaListResponse> {
-    await this.requireEdital(editalId);
+    const edital = await this.requireEdital(editalId);
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new BadRequestException('ids deve ser um array não vazio');
     }
@@ -326,6 +346,7 @@ export class CronogramaService {
       }
     });
 
+    await this.enqueueReingestaoEdital(edital);
     return this.buildListPayload(await this.listRows(editalId));
   }
 

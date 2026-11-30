@@ -16,6 +16,7 @@ import { Curso } from '../cursos/entities/curso.entity';
 import { Campus } from '../campus/entities/campus.entity';
 import { CandidaturasService } from '../candidaturas/candidaturas.service';
 import { DistribuicaoCota } from '../distribuicao-cotas/entities/distribuicao-cota.entity';
+import { AssistantService, editalSourceId } from '../assistant/assistant.service';
 import {
   assertCotaItemValid,
   assertCotasBatchValid,
@@ -33,6 +34,7 @@ export class OfertasService {
     @InjectRepository(DistribuicaoCota)
     private readonly cotasRepository: Repository<DistribuicaoCota>,
     private readonly candidaturasService: CandidaturasService,
+    private readonly assistantService: AssistantService,
   ) {}
 
   async create(dto: CreateOfertaDto): Promise<OfertaDetailResponse> {
@@ -48,7 +50,11 @@ export class OfertasService {
       campus: { id: dto.id_campus } as Campus,
     });
     const saved = await this.ofertaRepository.save(oferta);
-    return this.findOneWithWarnings(saved.id);
+    const detail = await this.findOneWithWarnings(saved.id);
+    // REQ-7.x: a oferta compõe o documento de metadados do edital (curso, campus,
+    // turno, vagas), então criá-la deixa aquele documento desatualizado.
+    await this.enqueueEdital(detail.id_edital, detail.edital?.numero_ano);
+    return detail;
   }
 
   async findAll(opts?: {
@@ -141,6 +147,9 @@ export class OfertasService {
 
   async update(id: number, dto: UpdateOfertaDto): Promise<OfertaDetailResponse> {
     const oferta = await this.findOne(id);
+    // Guardados antes da mutação: se o DTO mover a oferta de edital, o documento
+    // do edital de origem também fica desatualizado (ele listava esta oferta).
+    const editalOrigem = { id: oferta.id_edital, ano: oferta.edital?.numero_ano };
     if (dto.turno !== undefined) oferta.turno = dto.turno;
     if (dto.vagas_totais !== undefined) oferta.vagas_totais = dto.vagas_totais;
     if (dto.id_edital !== undefined) {
@@ -153,14 +162,46 @@ export class OfertasService {
       oferta.campus = { id: dto.id_campus } as Campus;
     }
     await this.ofertaRepository.save(oferta);
-    return this.findOneWithWarnings(id);
+    const detail = await this.findOneWithWarnings(id);
+    // REQ-7.x: reingere o edital da oferta (vagas/turno/campus entram no texto).
+    await this.enqueueEdital(detail.id_edital, detail.edital?.numero_ano);
+    if (editalOrigem.id !== detail.id_edital) {
+      await this.enqueueEdital(editalOrigem.id, editalOrigem.ano);
+    }
+    return detail;
   }
 
   async remove(id: number): Promise<void> {
+    // Resolve a oferta antes de apagar — o documento do edital precisa ser
+    // reconstruído sem ela, e depois do delete não há mais como saber qual era.
+    const oferta = await this.ofertaRepository.findOne({
+      where: { id },
+      relations: { edital: true },
+    });
     const result = await this.ofertaRepository.delete(id);
     if (result.affected === 0) {
       throw new NotFoundException(`Oferta com id ${id} não encontrada`);
     }
+    // REQ-7.x: enfileira a reingestão do edital (best-effort).
+    await this.enqueueEdital(oferta?.id_edital, oferta?.edital?.numero_ano);
+  }
+
+  /**
+   * REQ-7.x: pede a reingestão do documento de metadados do edital.
+   *
+   * Best-effort e silencioso em caso de falha — o `AssistantService` registra o
+   * aviso. Sem edital não há o que reindexar (oferta já removida do banco).
+   */
+  private async enqueueEdital(
+    editalId: number | undefined,
+    numeroAno: string | undefined,
+  ): Promise<void> {
+    if (editalId === undefined) return;
+    await this.assistantService.enqueueIngestaoBestEffort(
+      editalId,
+      'insert',
+      numeroAno ? editalSourceId(numeroAno) : null,
+    );
   }
 
   async replaceCotas(

@@ -45,7 +45,7 @@ O backend lê as seguintes variáveis (todas já presentes em `.env.sample`):
 | `SECRET_OR_KEY` | segredo para validar o JWT (deve ser igual ao de assinatura) |
 | `WEB_ORIGIN` | origens CORS permitidas (separadas por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
 | `N8N_CHAT_URL` | URL **absoluta** do webhook de chat (ex.: `https://n8n.exemplo.com/webhook/chat`) |
-| `N8N_KB_INGEST_URL` | URL **absoluta** do webhook kb-ingest (RAG), contrato `{ source_id, title, source_url, doc_type, edital_id, numero_ano, vigente, data }` + multipart por PDF |
+| `N8N_KB_INGEST_URL` | URL **absoluta** do webhook kb-ingest (RAG). Dois payloads: documento de edital (`{ source_id, title, source_url, doc_type, edital_id, numero_ano, vigente, data }`) + um multipart por PDF, e documento avulso de página/FAQ/curso (`{ source_id, doc_type, title, source_url, vigente, conteudo_hash, content }`) |
 | `N8N_BASE_URL` | **depreciado** — só usado pelo contrato legado de ingestão |
 | `N8N_INGEST_URL` | **depreciado** — caminho do webhook de ingestão legado (ex.: `/webhook/ingest`) |
 | `N8N_USER` | usuário Basic Auth configurado nos webhooks n8n (compartilhado) |
@@ -189,7 +189,19 @@ vem sempre preenchido (o gerado, quando o cliente não enviou nenhum) — é o
 valor que o cliente deve reter. Use o `messageId` em `POST /assistant/feedback`
 com `thumbs: "up"` ou `"down"`.
 
-### Ingestão RAG de editais
+### Ingestão RAG
+
+O índice (`public.psi_knowledge_base`) recebe documentos por **dois caminhos**,
+com donos diferentes. Os dois falam com o mesmo webhook (`kb-ingest`) e usam o
+mesmo vocabulário de metadados, mas cada `source_id` pertence a um único dono —
+é isso que permite as varreduras de um não apagarem o conteúdo do outro:
+
+| Caminho | Dono | `doc_type` | Como fica em dia |
+| --- | --- | --- | --- |
+| Fila de editais | `AssistantService.flushIngestoes` | `metadata`, `pdf` | gatilhos nas mutações de edital/oferta/cronograma |
+| Varredura de conteúdo | `AssistantDocumentosService.syncDocumentos` | `pagina`, `faq`, `curso` | `conteudo_hash`, a cada 15 min e no boot |
+
+#### Fila de editais
 
 Quando os termos, flags de publicação/inscrição ou PDFs vigentes de um edital
 mudam, o backend enfileira uma operação local em `AssistantIngestoes`.
@@ -197,6 +209,17 @@ mudam, o backend enfileira uma operação local em `AssistantIngestoes`.
 n8n. A resposta HTTP 2xx marca a linha como enviada; outros status ou erros de
 rede marcam erro. Além do endpoint manual, um flush automático roda a cada
 15 minutos (best-effort).
+
+Quem enfileira: `EditaisService` (criar, atualizar, remover e upload de PDF) e
+também `OfertasService` (criar, atualizar, remover) e `CronogramaService`
+(criar, atualizar, remover, reordenar). A razão é que vagas, turno, campus e
+datas do cronograma entram no documento do processo — sem esses gatilhos,
+"quantas vagas tem o curso X?" só se corrigiria quando alguém editasse o edital.
+Ao mover uma oferta para outro processo, `OfertasService.update` enfileira os
+**dois** editais: o documento do processo de origem também listava aquela oferta.
+Edições em `Cursos` não têm gatilho de propósito — o documento de curso é
+derivado das tabelas, então a varredura pega a mudança em até um ciclo (ver
+[Varredura de conteúdo](#varredura-de-conteúdo)).
 
 Há dois contratos de envio, escolhidos por configuração:
 
@@ -223,13 +246,41 @@ Documento de metadados (`Content-Type: application/json`):
     "termos_valor": "https://example.org/edital.pdf",
     "link_oficial": "https://example.org/edital.pdf",
     "publicado": true,
-    "inscricoes_abertas": true
+    "inscricoes_abertas": true,
+    "ofertas": [
+      {
+        "curso": "Técnico em Desenvolvimento de Sistemas",
+        "eixo_tecnologico": "Tecnologia da Informação",
+        "area_conhecimento": "Tecnologia da Informação",
+        "requisito_escolaridade": "Ensino Médio completo",
+        "campus": "Taguatinga",
+        "turno": "NOTURNO",
+        "vagas_totais": 40
+      }
+    ],
+    "cronograma": [
+      {
+        "tipo": "INSCRICAO",
+        "nome_exibido": "Inscrições",
+        "data_inicio": "2026-02-01T00:00:00.000Z",
+        "data_fim": "2026-02-20T00:00:00.000Z",
+        "descricao": null
+      }
+    ]
   }
 }
 ```
 
 `data` é o **texto indexado** (responde "as inscrições estão abertas?" sem ler
 nenhum PDF); as chaves irmãs viram **metadados** dos chunks.
+
+`ofertas` e `cronograma` são o que torna o documento do processo respondível
+sozinho: as colunas de vagas, turno, campus e curso não existem em `Editais` —
+elas vêm de `Ofertas` (com `Cursos` e `Campus`) — e o cronograma vem de
+`CronogramaEtapas`. Por isso o flush carrega
+`relations: { ofertas: { curso: true, campus: true } }`. O `tipo`/`nome_exibido`
+são gravados como estão no banco (enum e texto de exibição), e
+`data_inicio`/`data_fim` saem em ISO 8601.
 
 Um multipart por PDF (`multipart/form-data`), do mais antigo ao mais recente:
 
@@ -260,6 +311,19 @@ Campo ausente no payload é omitido do chunk, não gravado vazio — por isso os
 documento de metadados é sempre `vigente: "true"` (é reescrito a partir da linha
 atual de `Editais`). Os índices de `edital_id`, `pdf_created_at` e `vigente`
 estão em `database/25_w34_kb_metadata_indexes.sql`.
+
+`doc_type` separa os cinco tipos de documento do índice: `metadata` e `pdf` (o
+processo e suas versões de PDF, donos da fila de editais) e `pagina`, `faq` e
+`curso` (o conteúdo do app, dono da varredura). Um filtro de recuperação por
+`edital_id` só é seguro entre os dois primeiros; filtro por `vigente = 'true'` é
+seguro para todos, porque os três tipos da varredura também são gravados com
+`vigente: "true"` — a versão atual daquela fonte.
+
+Os documentos da varredura (`pagina`, `faq`, `curso`) **não** carregam
+`edital_id` nem `pdf_*`: eles não pertencem a um processo. Os documentos de
+edital (`metadata`, `pdf`) **não** carregam `conteudo_hash` — eles são
+gerenciados pela fila, que já sabe quando reenviá-los, e não pela detecção por
+hash.
 
 **A dedup tem duas camadas, com papéis diferentes.** O insert do PGVector não
 deduplica, então reindexar sem limpeza duplicaria todos os chunks.
@@ -299,10 +363,85 @@ O item da fila só é marcado `enviado` quando **todas** as requisições retorn
 `[{ "id": 123 }]`. Esse caminho loga um aviso de depreciação; migre para
 `N8N_KB_INGEST_URL`.
 
+#### Varredura de conteúdo
+
+O que **não** é edital — as telas do app do candidato, a FAQ do Hub e os cursos —
+não passa pela fila. `AssistantDocumentosService.syncDocumentos` monta o conjunto
+desejado a partir das tabelas e o compara com o que já está no índice:
+
+| `source_id` | `doc_type` | Origem | `source_url` |
+| --- | --- | --- | --- |
+| `pagina-<slug>` | `pagina` | `AssistantPaginas` (`ativo = true`) | rota da tela — vira a citação da resposta |
+| `faq-<id>` | `faq` | `HubService.getPublic()` (só `ativo = true`) | `/` (Central de Ajuda) |
+| `curso-<id>` | `curso` | `Cursos` + ofertas de editais publicados | `/` |
+
+As telas vêm semeadas pela migration `database/27_w34_assistant_paginas.sql`
+(uma linha por assunto: inscrição, envio de documentos, cotas, avisos, LGPD…), e
+`pagina` é o tipo que responde "como faço minha inscrição?" — o texto de cada
+linha é escrito a partir dos rótulos reais do app (abas, botões), não do banco de
+perguntas. O `conteudo` **não** é editável pelo admin: mudar a redação de uma
+página exige uma migration nova, porque um arquivo já aplicado nunca roda de
+novo (o mesmo vale para qualquer migração deste repositório). A FAQ, ao
+contrário, é editada em `/admin/hub` e a varredura pega a mudança no ciclo
+seguinte. A coluna `rota` vira a citação (`source_url`); o app é uma SPA em `/`,
+então só `/impugnacao` e `/offline` são URLs reais — `/inscricoes`, `/docs` e
+`/minhas-contestoes` são deep links que o app reconhece, e as demais telas usam
+`/`.
+
+O documento de curso é **derivado**, nunca redigido à mão: nome, eixo, área e
+requisito saem de `Cursos`; campus, turno e vagas saem das ofertas; e só ofertas
+de editais publicados são listadas. Um curso sem oferta publicada ainda ganha
+documento (os campos de catálogo valem sozinhos).
+
+**Detecção por `conteudo_hash`.** Cada documento carrega o sha256 do **texto
+indexado** exatamente como o agente o lê (`titulo\n\nconteudo` nas páginas,
+`pergunta\n\nresposta` na FAQ, o texto renderizado no curso) — nunca do envelope
+da requisição, que carrega campos voláteis como `source_url`. O serviço lê os
+hashes já gravados nos chunks com
+`SELECT DISTINCT metadata->>'source_id', metadata->>'conteudo_hash' … WHERE
+metadata->>'doc_type' IN ('pagina','faq','curso')` e reenvia apenas o que
+divergiu — inclusive `hash` nulo (chunk gravado antes de o workflow carregar o
+metadado, ou seja: anterior a esta versão). Ao final, remove os chunks dos
+`source_id` indexados que não existem mais (FAQ desativada, página removida,
+curso excluído). Não há tabela de controle: o próprio vetor registra o que foi
+indexado.
+
+Consequências práticas:
+
+- **`conteudo_hash` precisa chegar aos chunks**, o que depende de o workflow
+  ter sido reimportado (ver `n8n/examples/kb-ingest.README.md`). Sem ele, todo
+  ciclo reenvia tudo: o índice fica correto, só não fica barato.
+- **O índice é global.** O retriever não recebe `pageId` (o app envia apenas
+  `chatInput` e `sessionId`), então os documentos de página são recuperáveis por
+  assunto, não por tela.
+- **A varredura nunca toca em `metadata`/`pdf`.** Essa é a razão de ela filtrar
+  por `doc_type` na leitura e na remoção de órfãos: varrer o que pertence à fila
+  separaria o documento de um processo dos chunks dos seus PDFs.
+- **Um documento que falha não derruba os outros**: o erro é registrado no
+  resultado e a passagem continua.
+- As passagens são **serializadas em processo** (`syncDocumentos` encadeia numa
+  fila interna), então o tick e uma chamada manual nunca rodam ao mesmo tempo.
+  É um lock de processo: com mais de uma réplica do backend, este ponto precisa
+  de um advisory lock no banco, senão duas passagens concorrentes podem deixar
+  chunks duplicados com o mesmo hash.
+
+A passagem roda no boot (best-effort — aplicar a migration já basta para popular
+o índice) e a cada 15 minutos, além do endpoint manual. Se `AssistantPaginas`
+ainda não existir, o serviço loga **um** aviso e para de repetir, para não
+poluir o log a cada boot e a cada ciclo.
+
 Os endpoints de gestão `GET /assistant/auditoria` e
 `GET /assistant/ingestoes` exigem JWT de gestor e retornam até 200 registros
 recentes. A auditoria armazena mensagem, resposta, sessão, fontes, sentimento e
 eventual identificação do candidato.
+
+Os três endpoints de operação abaixo também exigem JWT de gestor:
+
+| Endpoint | Efeito |
+| --- | --- |
+| `POST /assistant/paginas/reindex` | Roda a varredura na hora. Corpo `{ "force": true }` reenvia tudo, mesmo com o hash em dia — útil depois de trocar o modelo de embeddings. Devolve `{ indexados, orfaos, erros, detalhes }`. |
+| `POST /assistant/ingestoes/requeue` | Recoloca itens em `erro` na fila como `pendente` (zerando `erro` e `enviado_em`). Corpo `{ "ids": [12, 13] }` restringe; omitido, pega todos os itens em `erro`. Devolve `{ requeueados }`. **É o único caminho de retry** — o flush lê apenas `pendente`, então um item em `erro` fica preso indefinidamente sem esta chamada. |
+| `POST /assistant/ingestoes/reindex` | Enfileira um `insert` para cada edital, sem fazer o flush (chame `/ingestoes/flush` depois). Aceita `?publicado=true` para limitar aos publicados. Editais que já têm item `pendente` são ignorados, e o lote é limitado a 200 — cada item da fila é N+1 POSTs síncronos de até 120 s. Devolve `{ enfileirados, ignorados }`. |
 
 ## Seeds de desenvolvimento
 

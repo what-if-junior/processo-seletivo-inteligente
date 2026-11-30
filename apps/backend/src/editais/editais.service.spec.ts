@@ -48,6 +48,7 @@ describe('EditaisService', () => {
 
   const assistantService = {
     enqueueIngestao: jest.fn().mockResolvedValue({ id: 1 }),
+    enqueueIngestaoBestEffort: jest.fn().mockResolvedValue(undefined),
   };
 
   const draftEdital: Edital = {
@@ -248,9 +249,43 @@ describe('EditaisService', () => {
 
       await service.update(10, { termos_modo: TermosModo.URL });
 
-      expect(assistantService.enqueueIngestao).toHaveBeenCalledWith(
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
         10,
         'update',
+        'edital-001-2026',
+      );
+    });
+
+    it('queues a delete with the source_id resolved before the row is gone', async () => {
+      editalRepo.findOne.mockResolvedValue({ ...draftEdital });
+      editalRepo.delete.mockResolvedValue({ affected: 1 });
+
+      await service.remove(10);
+
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        10,
+        'delete',
+        'edital-001-2026',
+      );
+    });
+
+    it('keeps the upload working when the queue is unavailable', async () => {
+      // O try/catch vive em `AssistantService.enqueueIngestaoBestEffort` (coberto
+      // em assistant.service.spec.ts): aqui só se fixa que a fila é chamada com
+      // o source_id derivado do edital, sem bloquear a resposta do upload.
+      editalRepo.findOne.mockResolvedValue(publishedEdital);
+      arquivoRepo.save.mockResolvedValue({ id: 2 });
+      qb.getMany.mockResolvedValue([{ id: 2, id_edital: 1 }]);
+
+      const meta = await service.uploadArquivo(1, {
+        buffer: Buffer.from('%PDF-1.4 minimal'),
+        mimetype: 'application/pdf',
+      });
+
+      expect(meta.id).toBe(2);
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        1,
+        'insert',
         'edital-001-2026',
       );
     });

@@ -9,12 +9,21 @@ import { CronogramaService } from './cronograma.service';
 import { CronogramaEtapa } from './entities/cronograma-etapa.entity';
 import { Edital } from '../editais/entities/edital.entity';
 import { NotificacoesService } from '../notificacoes/notificacoes.service';
+import { AssistantService } from '../assistant/assistant.service';
 
 describe('CronogramaService', () => {
   let service: CronogramaService;
 
-  const publishedEdital = { id: 1, publicado: true } as Edital;
-  const draftEdital = { id: 2, publicado: false } as Edital;
+  const publishedEdital = {
+    id: 1,
+    numero_ano: '001/2026',
+    publicado: true,
+  } as Edital;
+  const draftEdital = {
+    id: 2,
+    numero_ano: '002/2026',
+    publicado: false,
+  } as Edital;
 
   const etapaRepo = {
     find: jest.fn(),
@@ -40,6 +49,11 @@ describe('CronogramaService', () => {
     notifyCohortChange: jest.fn().mockResolvedValue(null),
   };
 
+  const assistantService = {
+    enqueueIngestao: jest.fn(),
+    enqueueIngestaoBestEffort: jest.fn().mockResolvedValue(undefined),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
     const module: TestingModule = await Test.createTestingModule({
@@ -48,6 +62,7 @@ describe('CronogramaService', () => {
         { provide: getRepositoryToken(CronogramaEtapa), useValue: etapaRepo },
         { provide: getRepositoryToken(Edital), useValue: editalRepo },
         { provide: NotificacoesService, useValue: notificacoesService },
+        { provide: AssistantService, useValue: assistantService },
       ],
     }).compile();
     service = module.get(CronogramaService);
@@ -201,5 +216,95 @@ describe('CronogramaService', () => {
     );
     expect(result.notificacao_disparo?.notificacao_id).toBe(99);
     expect(result.notificacao_disparo?.destinatarios).toBe(3);
+  });
+
+  describe('RAG ingestion queue (REQ-7.x)', () => {
+    const etapa = {
+      id: 5,
+      id_edital: 1,
+      tipo: TipoEtapaCronograma.MATRICULA,
+      nome_exibido: 'Matrícula',
+      data_inicio: new Date('2026-02-01'),
+      data_fim: new Date('2026-02-10'),
+      ordem: 3,
+      override: EtapaStatusOverride.AUTOMATICO,
+      elegivel_impugnacao: false,
+      elegivel_recurso: false,
+      template_instrucao_id: null,
+      descricao: null,
+    };
+
+    beforeEach(() => {
+      editalRepo.findOne.mockResolvedValue(publishedEdital);
+    });
+
+    it('enqueues the edital when an etapa is created', async () => {
+      etapaRepo.find
+        .mockResolvedValueOnce([]) // ordem
+        .mockResolvedValueOnce([etapa]);
+      etapaRepo.findOne.mockResolvedValue({ ...etapa });
+
+      await service.create(1, {
+        tipo: TipoEtapaCronograma.MATRICULA,
+        data_inicio: '2026-02-01T00:00:00.000Z',
+        data_fim: '2026-02-10T00:00:00.000Z',
+      });
+
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        1,
+        'insert',
+        'edital-001-2026',
+      );
+    });
+
+    it('enqueues the edital when an etapa is updated', async () => {
+      etapaRepo.findOne.mockResolvedValue({ ...etapa });
+      etapaRepo.find.mockResolvedValue([{ ...etapa }]);
+
+      await service.update(1, 5, { data_fim: '2026-02-15T00:00:00.000Z' });
+
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        1,
+        'insert',
+        'edital-001-2026',
+      );
+    });
+
+    it('enqueues the edital when an etapa is removed', async () => {
+      etapaRepo.findOne.mockResolvedValue({ ...etapa });
+      etapaRepo.delete.mockResolvedValue({ affected: 1 });
+
+      await service.remove(1, 5);
+
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        1,
+        'insert',
+        'edital-001-2026',
+      );
+    });
+
+    it('enqueues the edital when the ordem changes', async () => {
+      etapaRepo.find
+        .mockResolvedValueOnce([{ ...etapa }])
+        .mockResolvedValueOnce([{ ...etapa, ordem: 1 }]);
+
+      await service.reorder(1, [5]);
+
+      expect(assistantService.enqueueIngestaoBestEffort).toHaveBeenCalledWith(
+        1,
+        'insert',
+        'edital-001-2026',
+      );
+    });
+
+    it('does not enqueue when the etapa was not found', async () => {
+      etapaRepo.findOne.mockResolvedValue(null);
+      etapaRepo.delete.mockResolvedValue({ affected: 0 });
+
+      await expect(service.remove(1, 99)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(assistantService.enqueueIngestaoBestEffort).not.toHaveBeenCalled();
+    });
   });
 });

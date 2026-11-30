@@ -1,7 +1,11 @@
 # kb-ingest workflow (RAG ingestion)
 
 `kb-ingest.workflow.json` is an export of the **production** workflow that serves
-the `kb-ingest` webhook. `AssistantService.flushKbIngestItem` is the only caller.
+the `kb-ingest` webhook. The backend calls it from two places:
+`AssistantService.flushKbIngestItem` (one queued edital item — its metadata
+document plus one multipart per PDF of its history) and
+`AssistantService.ingestJsonDocument` (a single candidate-app page, hub FAQ item
+or curso, sent by the content sweep).
 
 It does double duty: the same workflow also hosts the **chat** flow (Chat
 Trigger → AI Agent → PGVector retriever) that answers candidate questions. Both
@@ -36,10 +40,10 @@ mismatch with the retrieval side would silently degrade answers).
 
 ## Contract
 
-The backend sends **three kinds of requests** to the same webhook. All are
+The backend sends **four kinds of requests** to the same webhook. All are
 authenticated with the same Basic Auth pair.
 
-**1. Metadata document** — `Content-Type: application/json`:
+**1. Edital metadata document** — `Content-Type: application/json`:
 
 ```json
 {
@@ -64,7 +68,12 @@ authenticated with the same Basic Auth pair.
 ```
 
 `data` is the **indexed text** (it answers "are inscriptions open?" without
-reading any PDF); the sibling keys are **chunk metadata**.
+reading any PDF); the sibling keys are **chunk metadata**. The backend fills it
+with the processo's `ofertas` (curso, eixo, área, requisito, campus, turno,
+vagas) and `cronograma` (etapas) as nested arrays — `Normalize Inputs`
+`JSON.stringify`s `data` as a whole, so it does not need to know their shape, and
+the same document answers "how many vagas in 002/2026?" and "when is the
+matrícula?".
 
 **2. One multipart per PDF of the edital history** — `multipart/form-data`
 (oldest first):
@@ -82,8 +91,62 @@ reading any PDF); the sibling keys are **chunk metadata**.
 | `vigente` | `"true"` on the newest PDF, `"false"` on superseded versions |
 | `file` | the PDF binary |
 
-**3. Generic payloads** (not used by this backend, kept for reuse):
-`file_url` / `file_urls` for public documents, or raw `content` / `data` text.
+**3. Content documents** (pages, FAQ, cursos) — `Content-Type:
+application/json`, routed by `Normalize Inputs` to the JSON path via its raw
+`content` field:
+
+```json
+{
+  "source_id": "pagina-inscricao",
+  "title": "Fazer a inscrição",
+  "source_url": "/",
+  "doc_type": "pagina",
+  "vigente": true,
+  "conteudo_hash": "9f2c…",
+  "content": "Fazer a inscrição\n\nAbra o curso pretendido e toque em INSCREVER-SE. …"
+}
+```
+
+These carry no `edital_id` and no `pdf_*` — they do not belong to a processo.
+`conteudo_hash` is what makes the sweep cheap: see
+[Content documents](#content-documents) below.
+
+**4. Generic payloads** (not used by this backend, kept for reuse):
+`file_url` / `file_urls` for public documents.
+
+## Content documents
+
+The candidate-facing half of the index — how to use the app, the hub FAQ, and
+what each curso offers — arrives through this same webhook, as plain JSON
+documents (`doc_type` `pagina`, `faq` or `curso`). They are sent by the backend's
+content sweep, not by the edital queue, and the sweep is the only thing that
+reads or deletes them.
+
+`conteudo_hash` is the sha256 of **exactly the indexed text** (`titulo` +
+`conteudo`, or `pergunta` + `resposta`, or the rendered curso text) — never of
+the request envelope, whose `source_url` and other fields can change without the
+text changing. The sweep reads the hashes already stored on the chunks and
+re-sends only the documents whose text changed:
+
+```sql
+SELECT DISTINCT metadata->>'source_id'     AS source_id,
+                metadata->>'doc_type'      AS doc_type,
+                metadata->>'conteudo_hash' AS hash
+  FROM public.psi_knowledge_base
+ WHERE metadata->>'doc_type' IN ('pagina','faq','curso');
+```
+
+**This only works if the loaders carry `conteudo_hash` onto the chunks** — which
+is why the shipped export maps it in both Data Loaders (see
+[Chunk metadata](#chunk-metadata)) and why this file must be re-imported for the
+key to reach a running instance. On an instance still running an older export the
+chunk has no hash, so the sweep treats every document as stale and re-embeds the
+whole set on each cycle. The index stays correct; it just stops being
+incremental, and each cycle costs one embedding call per document.
+
+Edital documents deliberately carry **no** `conteudo_hash`: their path is driven
+by the `AssistantIngestoes` queue, which already knows when to re-send them, so
+the key would be a metadata field nothing reads.
 
 ## Flow
 
@@ -99,6 +162,7 @@ Ingest Webhook (POST /webhook/kb-ingest, response: Respond to Webhook)
             │                                                                      └─ Insert Files to PGVector
             └─ JSON → Prepare JSON Item → Delete Old Chunks (JSON)
                         └─ Restore JSON Payload → Insert JSON to PGVector
+                             (edital metadata documents and the content docs)
 
 Insert Files to PGVector ─┐
 Insert JSON to PGVector ──┴→ Build API Response → Respond to Webhook (200)
@@ -152,7 +216,10 @@ a delete would double every chunk. Two layers handle that:
 2. **These nodes make each request idempotent.** They match `source_id`
    *exactly*, so on the Files path (`source_id` carries `#pdf-<id>`) they clear
    only that one version, just before re-inserting it. Replaying a single
-   request therefore cannot duplicate its own chunks.
+   request therefore cannot duplicate its own chunks. This is also what makes
+   the re-send of an unchanged content document (`pagina-<slug>`, `faq-<id>`,
+   `curso-<id>`) safe: the JSON path deletes that one `source_id` and rebuilds
+   it.
 
 They are therefore complementary, not redundant: the nodes never see the
 `#pdf-%` siblings, and the backend's pass is what removes those. Because the
@@ -163,27 +230,34 @@ idempotent — keep that order if you ever reorder the flow.
 
 `Normalize Inputs` copies the optional metadata fields it finds on the request
 body (`doc_type`, `edital_id`, `numero_ano`, `pdf_id`, `pdf_created_at`,
-`vigente`) onto the item; both Data Loaders map the same nine keys into
-`metadata`. A key that is absent from the payload is omitted from the chunk
-rather than written as an empty string — that is why the backend sends `pdf_*`
-only on the multipart requests.
+`vigente`, `conteudo_hash`) onto the item; both Data Loaders map the same ten
+keys into `metadata`. A key that is absent from the payload is omitted from the
+chunk rather than written as an empty string — that is why the backend sends
+`pdf_*` only on the multipart requests, and `edital_id`/`pdf_*` never on the
+content documents.
 
 | Key | Example | Purpose |
 | --- | --- | --- |
 | `source_id` | `edital-002-2026#pdf-120` | dedup / re-index key |
 | `source_name` | `002/2026` | display |
 | `source_url` | `https://.../edital.pdf` | citation link |
-| `doc_type` | `pdf` \| `metadata` | tell the indexed JSON from a PDF |
+| `doc_type` | `pdf` \| `metadata` \| `pagina` \| `faq` \| `curso` | tell the indexed kinds apart |
 | `edital_id` | `2` | group all versions of one processo |
 | `numero_ano` | `002/2026` | display / citation |
 | `pdf_id` | `120` | `EditalArquivos.id` |
 | `pdf_created_at` | `2026-05-15T00:00:00.000Z` | filter by cronograma phase date |
 | `vigente` | `"true"` \| `"false"` | skip superseded retificações |
+| `conteudo_hash` | `9f2c…` | sha256 of the indexed text — the content sweep's dirty check |
 
 `vigente` is the string `"true"`/`"false"`, matching
 `metadata->>'vigente' = 'true'`. The metadata document is always `vigente:
 "true"`: it is rewritten from the current `Editais` row on every ingest, so it
-describes the edital as it stands now.
+describes the edital as it stands now. The content documents are written with
+`vigente: "true"` for the same reason — they are replaced wholesale whenever the
+underlying row changes, so what is in the index is by construction the current
+version of that page, FAQ item or curso. A retrieval filter of
+`vigente = 'true'` is therefore safe for every `doc_type`; a filter on
+`edital_id` is not (content documents have none).
 
 Indexes for `edital_id`, `pdf_created_at` and `vigente` live in
 `database/25_w34_kb_metadata_indexes.sql`.
@@ -209,6 +283,11 @@ what keeps superseded text out of an answer:
 - `vigente = "true"` for "what are the current rules?", or
 - `pdf_created_at <= <cronograma phase date>` for "what did the edital say
   during the inscription phase?".
+
+Retrieval is **global**: the candidate app posts only `chatInput` and
+`sessionId`, so no `pageId` ever reaches the retriever. The `pagina` documents
+are therefore retrievable by topic app-wide — they are what answers "how do I
+sign up?" — and the agent picks the app screen to mention from the text itself.
 
 Adding it means configuring the retriever's metadata filter (or querying
 `psi_knowledge_base` yourself); the three indexes above are what make those

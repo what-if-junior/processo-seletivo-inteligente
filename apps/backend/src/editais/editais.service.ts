@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { AssistantOperacao, TermosModo } from '@repo/types';
+import { TermosModo } from '@repo/types';
 import { Edital } from './entities/edital.entity';
 import { EditalArquivo } from './entities/edital-arquivo.entity';
 import { CreateEditalDto } from './dto/create-edital.dto';
@@ -188,7 +188,7 @@ export class EditaisService {
     const termosChanged =
       dto.termos_modo !== undefined || dto.termos_valor !== undefined;
     if (flagsChanged || termosChanged) {
-      await this.enqueueIngestaoBestEffort(
+      await this.assistantService.enqueueIngestaoBestEffort(
         id,
         'update',
         editalSourceId(saved.numero_ano),
@@ -245,7 +245,7 @@ export class EditaisService {
       throw new NotFoundException(`Edital com id ${id} não encontrado`);
     }
     // REQ-7.x: enfileira remoção do índice RAG (best-effort).
-    await this.enqueueIngestaoBestEffort(id, 'delete', sourceId);
+    await this.assistantService.enqueueIngestaoBestEffort(id, 'delete', sourceId);
   }
 
   async uploadArquivo(
@@ -276,7 +276,7 @@ export class EditaisService {
     const edital = await this.editalRepository.findOne({
       where: { id: editalId },
     });
-    await this.enqueueIngestaoBestEffort(
+    await this.assistantService.enqueueIngestaoBestEffort(
       editalId,
       'insert',
       edital ? editalSourceId(edital.numero_ano) : null,
@@ -370,21 +370,6 @@ export class EditaisService {
    * Enfileira a ingestão RAG sem nunca quebrar a operação do edital:
    * falha na fila é apenas logada (best-effort).
    */
-  private async enqueueIngestaoBestEffort(
-    editalId: number,
-    operacao: AssistantOperacao,
-    sourceId?: string | null,
-  ): Promise<void> {
-    try {
-      await this.assistantService.enqueueIngestao(editalId, operacao, sourceId);
-    } catch (err) {
-      console.warn(
-        `[assistant] falha ao enfileirar ingestão edital=${editalId} op=${operacao}`,
-        err,
-      );
-    }
-  }
-
   private assertPdfBuffer(buffer: Buffer, mimetype?: string) {
     const mimeOk =
       !mimetype ||

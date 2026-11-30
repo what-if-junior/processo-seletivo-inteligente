@@ -8,7 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Interval } from '@nestjs/schedule';
-import { Repository } from 'typeorm';
+import { FindOptionsWhere, In, Repository } from 'typeorm';
 import { randomUUID } from 'node:crypto';
 import {
   AssistantOperacao,
@@ -28,6 +28,7 @@ import { EditalArquivo } from '../editais/entities/edital-arquivo.entity';
 import { Candidatura } from '../candidaturas/entities/candidatura.entity';
 import { User } from '../user/entities/user.entity';
 import { HubService } from '../hub/hub.service';
+import { CronogramaEtapa } from '../cronograma/entities/cronograma-etapa.entity';
 
 /** Limite de áudio aceito pelo assistente: 25MB em bytes. */
 const AUDIO_MAX_BYTES = 26_214_400;
@@ -44,8 +45,14 @@ const STATUS_CANDIDATURA_ATIVOS = new Set<StatusCandidatura>([
 const FALLBACK_MENSAGEM =
   'Ainda não tenho essa informação. Fale com a central de atendimento ou consulte o edital oficial.';
 
-/** Intervalo (ms) do flush automático da fila de ingestão RAG. */
-const INGESTAO_FLUSH_INTERVAL_MS = 15 * 60 * 1000;
+/**
+ * Intervalo (ms) do flush automático da fila de ingestão RAG e do sync de
+ * documentos (páginas, FAQ e cursos) para o mesmo índice.
+ */
+export const INGESTAO_FLUSH_INTERVAL_MS = 15 * 60 * 1000;
+
+/** Teto de editais enfileirados por chamada de reindexação em lote. */
+const REINDEX_EDITAIS_MAX = 200;
 
 /** Prefixo do source_id usado no webhook kb-ingest para dedup/re-index. */
 const SOURCE_ID_PREFIX = 'edital-';
@@ -108,6 +115,31 @@ export interface FlushIngestoesResult {
   }>;
 }
 
+/**
+ * Documento indexável no RAG que não descreve um edital: uma página do app do
+ * candidato, uma FAQ do hub ou um curso.
+ *
+ * O transporte é o mesmo do documento de metadados do edital (JSON para o
+ * webhook kb-ingest), mas o texto indexado vai em `content` — é o campo que a
+ * branch de JSON cru do workflow lê (`body.content ?? body.data ?? body`).
+ */
+export interface KbDocumentPayload {
+  source_id: string;
+  doc_type: 'pagina' | 'faq' | 'curso';
+  title: string;
+  source_url?: string | null;
+  /** sha256 do `content`, gravado nos chunks para detectar desatualização. */
+  conteudo_hash: string;
+  content: string;
+}
+
+/** Documento já presente no índice, com o `conteudo_hash` dos seus chunks. */
+export interface KbIndexedDocument {
+  source_id: string;
+  doc_type: string;
+  hash: string | null;
+}
+
 /** Mapeia a variável de ambiente para a chave usada em AssistantWebhookLogs. */
 const WEBHOOK_LOG_KEY: Record<string, string> = {
   N8N_CHAT_URL: 'chat',
@@ -150,11 +182,17 @@ export interface AssistantStatus {
  *   com fallback determinístico para as FAQs do hub quando o n8n está indisponível.
  * - `feedback`: registra o thumbs up/down do usuário sobre uma resposta.
  * - `enqueueIngestao` / `flushIngestoes`: fila de sincronização edital → índice RAG.
+ * - `requeueIngestoes` / `enqueueReindexEditais`: recuperação do índice pela gestão.
+ * - `ingestJsonDocument` / `listIndexedDocs` / `deleteKbChunksBySourceId`:
+ *   primitivas do índice reaproveitadas por `AssistantDocumentosService`.
  * - `listAuditoria` / `listIngestoes`: consultas administrativas.
  */
 @Injectable()
 export class AssistantService {
   private readonly logger = new Logger(AssistantService.name);
+
+  /** Flush em andamento, compartilhado por chamadas concorrentes. */
+  private flushEmAndamento: Promise<FlushIngestoesResult> | null = null;
 
   constructor(
     @InjectRepository(AssistantInteracao)
@@ -165,6 +203,8 @@ export class AssistantService {
     private readonly editalRepo: Repository<Edital>,
     @InjectRepository(EditalArquivo)
     private readonly editalArquivoRepo: Repository<EditalArquivo>,
+    @InjectRepository(CronogramaEtapa)
+    private readonly etapaRepo: Repository<CronogramaEtapa>,
     @InjectRepository(Candidatura)
     private readonly candidaturaRepo: Repository<Candidatura>,
     @InjectRepository(User)
@@ -315,6 +355,174 @@ export class AssistantService {
   }
 
   /**
+   * Enfileira a ingestão RAG sem nunca quebrar a operação de origem: falha na
+   * fila é apenas logada (best-effort).
+   *
+   * Compartilhado por editais, ofertas e cronograma — todos alteram texto que o
+   * índice precisa refletir.
+   */
+  async enqueueIngestaoBestEffort(
+    editalId: number,
+    operacao: AssistantOperacao,
+    sourceId?: string | null,
+  ): Promise<void> {
+    try {
+      await this.enqueueIngestao(editalId, operacao, sourceId);
+    } catch (err) {
+      this.logger.warn(
+        `[assistant] falha ao enfileirar ingestão edital=${editalId} op=${operacao}`,
+        err,
+      );
+    }
+  }
+
+  /**
+   * Recoloca itens em `erro` na fila, para o próximo flush tentar de novo.
+   *
+   * É o único caminho de retry: `flushIngestoes` lê apenas `pendente`, então um
+   * item marcado `erro` (por exemplo, uma ingestão que falhou enquanto a
+   * credencial Postgres do n8n apontava para outro banco) ficaria preso para
+   * sempre. Zera também `enviado_em`, que descreve a última tentativa.
+   *
+   * @param ids quando informado, restringe aos itens indicados.
+   */
+  async requeueIngestoes(ids?: number[]): Promise<{ requeueados: number }> {
+    const where: FindOptionsWhere<AssistantIngestao> = { status: 'erro' };
+    if (ids?.length) where.id = In(ids);
+
+    const result = await this.ingestaoRepo.update(where, {
+      status: 'pendente',
+      erro: null,
+      enviado_em: null,
+    });
+    return { requeueados: result.affected ?? 0 };
+  }
+
+  /**
+   * Enfileira um `insert` para cada edital, para reconstruir o índice sem
+   * passar por cada processo no admin.
+   *
+   * Editais que já têm item `pendente` são ignorados — evita empilhar a mesma
+   * ingestão duas vezes — e o lote é limitado. O trabalho pesado fica para o
+   * flush, que roda uma passagem por vez.
+   */
+  async enqueueReindexEditais(opts?: {
+    publicado?: boolean;
+    limite?: number;
+  }): Promise<{ enfileirados: number; ignorados: number }> {
+    const where: FindOptionsWhere<Edital> = {};
+    if (opts?.publicado !== undefined) where.publicado = opts.publicado;
+
+    const editais = await this.editalRepo.find({
+      where,
+      order: { id: 'ASC' },
+      take: opts?.limite ?? REINDEX_EDITAIS_MAX,
+    });
+
+    const pendentes = await this.ingestaoRepo.find({
+      where: { status: 'pendente' },
+      select: { id_edital: true },
+    });
+    const jaNaFila = new Set(pendentes.map((item) => Number(item.id_edital)));
+
+    let enfileirados = 0;
+    let ignorados = 0;
+    for (const edital of editais) {
+      if (jaNaFila.has(Number(edital.id))) {
+        ignorados++;
+        continue;
+      }
+      await this.enqueueIngestaoBestEffort(
+        edital.id,
+        'insert',
+        editalSourceId(edital.numero_ano),
+      );
+      enfileirados++;
+    }
+
+    return { enfileirados, ignorados };
+  }
+
+  /**
+   * Documentos já indexados dos tipos informados, com o `conteudo_hash` dos
+   * chunks.
+   *
+   * `hash` vem `null` nos chunks gravados antes de o workflow carregar esse
+   * metadado — o chamador trata `null` como desatualizado. Filtrar por
+   * `doc_type` é o que impede o sync de páginas/FAQ/cursos de enxergar (e
+   * apagar) os documentos de edital, que têm outro dono.
+   */
+  async listIndexedDocs(docTypes: string[]): Promise<KbIndexedDocument[]> {
+    const rows = (await this.ingestaoRepo.query(
+      `SELECT DISTINCT metadata->>'source_id'     AS source_id,
+                       metadata->>'doc_type'      AS doc_type,
+                       metadata->>'conteudo_hash' AS hash
+          FROM public.psi_knowledge_base
+         WHERE metadata->>'doc_type' = ANY($1)`,
+      [docTypes],
+    )) as Array<{
+      source_id: string | null;
+      doc_type: string | null;
+      hash: string | null;
+    }>;
+
+    return rows
+      .filter(
+        (
+          row,
+        ): row is {
+          source_id: string;
+          doc_type: string;
+          hash: string | null;
+        } => Boolean(row.source_id && row.doc_type),
+      )
+      .map((row) => ({
+        source_id: row.source_id,
+        doc_type: row.doc_type,
+        hash: row.hash,
+      }));
+  }
+
+  /**
+   * Indexa um documento avulso (página, FAQ ou curso) no índice RAG.
+   *
+   * A dedup é a mesma do caminho de edital: apaga os chunks do `source_id`
+   * antes de inserir. Não lança — devolve `null` em sucesso ou a descrição do
+   * erro, para o chamador seguir com os demais documentos do lote em vez de
+   * abortar a passagem inteira por causa de um documento ruim.
+   */
+  async ingestJsonDocument(doc: KbDocumentPayload): Promise<string | null> {
+    const kbIngestUrl = this.configService
+      .get<string>('N8N_KB_INGEST_URL')
+      ?.trim();
+    if (!kbIngestUrl) return 'N8N_KB_INGEST_URL não configurado';
+    if (!this.n8nClient.hasCredentials()) {
+      return 'N8N_KB_INGEST_URL sem credenciais Basic Auth';
+    }
+
+    try {
+      await this.deleteKbChunksBySourceId(doc.source_id);
+    } catch (err) {
+      return `dedup: ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    const result = await this.postKbIngestJson(
+      kbIngestUrl,
+      {
+        source_id: doc.source_id,
+        title: doc.title,
+        ...(doc.source_url ? { source_url: doc.source_url } : {}),
+        doc_type: doc.doc_type,
+        vigente: true,
+        conteudo_hash: doc.conteudo_hash,
+        content: doc.content,
+      },
+      doc.source_id,
+    );
+    return result === true ? null : result;
+  }
+
+  /**
    * Descarrega a fila de ingestões pendentes para o n8n.
    *
    * Dois modos, escolhidos por configuração:
@@ -327,7 +535,19 @@ export class AssistantService {
    *
    * Atualiza o status da fila para 'enviado' ou 'erro' conforme o resultado.
    */
-  async flushIngestoes(): Promise<FlushIngestoesResult> {
+  flushIngestoes(): Promise<FlushIngestoesResult> {
+    // Uma passagem por vez: o flush automático de 15 minutos e uma chamada
+    // manual podem coincidir, e dois flushes concorrentes sobre os mesmos itens
+    // `pendente` enviariam os mesmos documentos duas vezes.
+    if (!this.flushEmAndamento) {
+      this.flushEmAndamento = this.doFlush().finally(() => {
+        this.flushEmAndamento = null;
+      });
+    }
+    return this.flushEmAndamento;
+  }
+
+  private async doFlush(): Promise<FlushIngestoesResult> {
     const pendentes = await this.ingestaoRepo.find({
       where: { status: 'pendente' },
       order: { id: 'ASC' },
@@ -516,8 +736,12 @@ export class AssistantService {
       return;
     }
 
+    // `ofertas.curso` e `ofertas.campus` são carregados porque o documento de
+    // metadados indexa vagas, turno e campus — nenhuma dessas colunas existe em
+    // `Editais`; o caminho é a relação.
     const edital = await this.editalRepo.findOne({
       where: { id: item.id_edital },
+      relations: { ofertas: { curso: true, campus: true } },
     });
     if (!edital) {
       item.status = 'erro';
@@ -528,6 +752,13 @@ export class AssistantService {
     }
 
     const sourceId = item.source_id ?? editalSourceId(edital.numero_ano);
+
+    // Cronograma do edital (tabela "CronogramaEtapas") — indexado junto do
+    // documento de metadados para responder "quando é a matrícula?".
+    const etapas = await this.etapaRepo.find({
+      where: { id_edital: edital.id },
+      order: { ordem: 'ASC', id: 'ASC' },
+    });
     const sourceUrl =
       edital.link_oficial ??
       (edital.termos_modo === 'URL' ? edital.termos_valor : null);
@@ -584,6 +815,26 @@ export class AssistantService {
           link_oficial: edital.link_oficial,
           publicado: edital.publicado,
           inscricoes_abertas: edital.inscricoes_abertas,
+          // Vagas, turno e campus vêm das ofertas: sem eles o índice não
+          // responde "quantas vagas para Culinária no 002/2026?".
+          ofertas: (edital.ofertas ?? []).map((oferta) => ({
+            curso: oferta.curso?.nome ?? null,
+            eixo_tecnologico: oferta.curso?.eixo_tecnologico ?? null,
+            area_conhecimento: oferta.curso?.area_conhecimento ?? null,
+            requisito_escolaridade:
+              oferta.curso?.requisito_escolaridade ?? null,
+            campus: oferta.campus?.nome ?? null,
+            turno: oferta.turno,
+            vagas_totais: oferta.vagas_totais,
+          })),
+          // Mesmo papel: o cronograma responde "quando é a matrícula?".
+          cronograma: etapas.map((etapa) => ({
+            tipo: etapa.tipo,
+            nome_exibido: etapa.nome_exibido,
+            data_inicio: etapa.data_inicio,
+            data_fim: etapa.data_fim,
+            descricao: etapa.descricao ?? null,
+          })),
         },
       },
       'metadados',
@@ -694,13 +945,14 @@ export class AssistantService {
   }
 
   /**
-   * Remove do índice todos os chunks de um `source_id`: o documento de
-   * metadados (id base) e cada PDF do histórico (`<source_id>#pdf-<id>`).
+   * Remove do índice todos os chunks de um `source_id`: o documento base e cada
+   * PDF do histórico (`<source_id>#pdf-<id>`).
    *
    * É a única rotina de dedup do RAG — o n8n apenas embeda e insere. Lança em
-   * falha para que o chamador decida abortar o item.
+   * falha para que o chamador decida abortar o item; o sync de documentos
+   * (`AssistantDocumentosService`) também a usa, para remover órfãos.
    */
-  private async deleteKbChunksBySourceId(sourceId: string): Promise<void> {
+  async deleteKbChunksBySourceId(sourceId: string): Promise<void> {
     await this.ingestaoRepo.query(
       `DELETE FROM public.psi_knowledge_base
         WHERE metadata->>'source_id' = $1
