@@ -1,20 +1,36 @@
 {
-  "name": "kb-ingest",
   "nodes": [
+    {
+      "parameters": {
+        "content": "### Ingestion API (POST /webhook/kb-ingest)\nAccepts 3 payload types via Basic Auth:\n1. **Multipart files** (`multipart/form-data`)\n2. **Public file URLs** (`file_url` or `file_urls`)\n3. **Raw JSON / text** (`data` or `content`)\n\nPass a consistent `source_id` to update/re-index without duplicates.",
+        "height": 280,
+        "width": 440,
+        "color": 4
+      },
+      "id": "96a81c92-7bb6-4630-8799-9d2504ad7c03",
+      "name": "Sticky Note - API",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -80,
+        -40
+      ],
+      "typeVersion": 1
+    },
     {
       "parameters": {
         "httpMethod": "POST",
         "path": "kb-ingest",
         "authentication": "basicAuth",
-        "responseMode": "onReceived",
-        "options": {
-          "binaryProperty": "file"
-        }
+        "responseMode": "responseNode",
+        "options": {}
       },
       "id": "3be58545-5d0d-4dd2-9ed2-ef0c0b798bd4",
       "name": "Ingest Webhook",
       "type": "n8n-nodes-base.webhook",
-      "position": [-60, 320],
+      "position": [
+        -60,
+        320
+      ],
       "webhookId": "82848bc4-5ea2-4e5a-8bb6-3c09b94a8c5d",
       "typeVersion": 2,
       "credentials": {
@@ -26,253 +42,828 @@
     },
     {
       "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "loose",
-            "version": 2
-          },
-          "conditions": [
-            {
-              "id": "has-binary-file",
-              "leftValue": "={{ !!$binary.file }}",
-              "rightValue": "",
-              "operator": {
-                "type": "boolean",
-                "operation": "true",
-                "singleValue": true
-              }
-            }
-          ],
-          "combinator": "and"
-        },
-        "options": {}
+        "jsCode": "const results = [];\n\nfor (const item of $input.all()) {\n  const body = item.json?.body ?? item.json ?? {};\n  const binary = item.binary ?? {};\n  const binaryKeys = Object.keys(binary);\n\n  // 1) Multipart uploaded file(s)\n  if (binaryKeys.length > 0) {\n    for (const key of binaryKeys) {\n      const file = binary[key];\n      const fileName = file.fileName || key;\n      const sourceId = body.source_id\n        ? (binaryKeys.length > 1 ? `${body.source_id}:${fileName}` : String(body.source_id))\n        : fileName;\n\n      results.push({\n        json: {\n          source_id: sourceId,\n          source_type: 'binary',\n          source_name: body.title || fileName,\n          source_url: body.source_url || body.file_url || '',\n        },\n        binary: {\n          data: file,\n        },\n      });\n    }\n    continue;\n  }\n\n  // 2) Direct public file URL(s)\n  const urls = Array.isArray(body.file_urls)\n    ? body.file_urls\n    : (body.file_url ? [body.file_url] : []);\n\n  if (urls.length > 0) {\n    for (const entry of urls) {\n      const url = typeof entry === 'string' ? entry : entry.url;\n      if (!url) continue;\n      const entryId = typeof entry === 'object' && entry.source_id ? entry.source_id : null;\n      const entryTitle = typeof entry === 'object' && entry.title ? entry.title : null;\n      const sourceId = entryId || (urls.length === 1 && body.source_id ? String(body.source_id) : url);\n\n      results.push({\n        json: {\n          source_id: sourceId,\n          source_type: 'url',\n          source_name: entryTitle || body.title || url.split('/').pop() || url,\n          source_url: url,\n          file_url: url,\n        },\n      });\n    }\n    continue;\n  }\n\n  // 3) Raw JSON or plain text payload\n  const rawContent = body.content ?? body.data ?? body;\n  const contentString = typeof rawContent === 'string'\n    ? rawContent\n    : JSON.stringify(rawContent, null, 2);\n\n  const sourceId = String(body.source_id || body.id || body.title || 'json-payload');\n\n  results.push({\n    json: {\n      source_id: sourceId,\n      source_type: 'json',\n      source_name: body.title || sourceId,\n      source_url: body.source_url || '',\n      content: contentString,\n    },\n  });\n}\n\nreturn results;"
       },
-      "id": "b1a0c1d2-0001-4000-8000-000000000001",
-      "name": "Has PDF?",
-      "type": "n8n-nodes-base.if",
-      "position": [180, 320],
+      "id": "85a13f0f-8a50-4d6d-bc28-3b0f1e270854",
+      "name": "Normalize Inputs",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        180,
+        320
+      ],
       "typeVersion": 2
     },
     {
       "parameters": {
-        "operation": "executeQuery",
-        "query": "DELETE FROM public.psi_knowledge_base\n WHERE metadata->>'source_id' = $1\n    OR metadata->>'source_id' LIKE $1 || '#pdf-%';",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.source_type }}",
+                    "rightValue": "url",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "URL"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.source_type }}",
+                    "rightValue": "binary",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Binary"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.source_type }}",
+                    "rightValue": "json",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "JSON"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "78bc863b-4656-4ab4-91c0-c307cbbc73a3",
+      "name": "Route by Input Type",
+      "type": "n8n-nodes-base.switch",
+      "position": [
+        420,
+        320
+      ],
+      "typeVersion": 3.2
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.file_url }}",
         "options": {
-          "queryReplacement": "={{ $('Ingest Webhook').item.json.body.source_id }}"
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
         }
       },
-      "id": "b1a0c1d2-0002-4000-8000-000000000002",
-      "name": "Drop Old Chunks",
-      "type": "n8n-nodes-base.postgres",
-      "position": [400, 200],
-      "typeVersion": 2.5,
-      "credentials": {
-        "postgres": {
-          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
-          "name": "Processo Seletivo Postgres"
-        }
-      }
+      "id": "b2b6ab94-0007-4f30-8ad5-58e224ed0fe3",
+      "name": "Download File from URL",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        660,
+        140
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const meta = $('Route by Input Type').item.json;\nreturn {\n  json: {\n    source_id: meta.source_id,\n    source_name: meta.source_name || $binary?.data?.fileName || meta.file_url,\n    source_url: meta.source_url || meta.file_url,\n    source_type: 'binary',\n  },\n  binary: $binary,\n};"
+      },
+      "id": "1bd63110-24fe-4050-a260-3939c0d42572",
+      "name": "Attach URL Metadata",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        880,
+        140
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all();"
+      },
+      "id": "e831536c-0b03-428e-ac23-33df48faa312",
+      "name": "Prepare Binary Item",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1120,
+        240
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const originals = $('Prepare Binary Item').all();\nconst deleted = $input.all();\n\nreturn originals.map((orig, i) => ({\n  json: {\n    ...orig.json,\n    deleted_chunks: deleted[i]?.json?.deleted_chunks ?? 0,\n  },\n  binary: orig.binary,\n}));"
+      },
+      "id": "ffdd4448-fc8b-4b41-8107-51b69c95c9c0",
+      "name": "Restore Binary & Metadata",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1560,
+        240
+      ],
+      "typeVersion": 2
     },
     {
       "parameters": {
         "mode": "insert",
         "tableName": "psi_knowledge_base",
-        "options": {
-          "idColumnName": "id",
-          "vectorColumnName": "embedding",
-          "contentColumnName": "text",
-          "metadataColumnName": "metadata"
-        }
-      },
-      "id": "b1a0c1d2-0003-4000-8000-000000000003",
-      "name": "PGVector Insert",
-      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
-      "position": [840, 200],
-      "typeVersion": 1.1,
-      "credentials": {
-        "postgres": {
-          "id": "REPLACE_WITH_POSTGRES_CREDENTIAL_ID",
-          "name": "Processo Seletivo Postgres"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "model": "text-embedding-3-small",
         "options": {}
       },
-      "id": "b1a0c1d2-0004-4000-8000-000000000004",
-      "name": "OpenAI Embeddings",
-      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
-      "position": [840, 400],
-      "typeVersion": 1,
+      "id": "c1790961-2fb2-4115-9925-49a47448a706",
+      "name": "Insert Files to PGVector",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "position": [
+        1800,
+        240
+      ],
+      "typeVersion": 1.3,
       "credentials": {
-        "openAiApi": {
-          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
-          "name": "OpenAI"
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
         }
       }
     },
     {
       "parameters": {
-        "jsonMode": "expressionData",
-        "jsonData": "={{ $('Ingest Webhook').item.json.body.source_id }}",
+        "dataType": "binary",
+        "binaryMode": "specificField",
         "options": {
           "metadata": {
             "metadataValues": [
               {
                 "name": "source_id",
-                "value": "={{ $('Ingest Webhook').item.json.body.source_id }}"
+                "value": "={{ $json.source_id }}"
               },
               {
-                "name": "edital_id",
-                "value": "={{ $('Ingest Webhook').item.json.body.data.id }}"
-              },
-              {
-                "name": "numero_ano",
-                "value": "={{ $('Ingest Webhook').item.json.body.data.numero_ano }}"
-              },
-              {
-                "name": "title",
-                "value": "={{ $('Ingest Webhook').item.json.body.title }}"
+                "name": "source_name",
+                "value": "={{ $json.source_name }}"
               },
               {
                 "name": "source_url",
-                "value": "={{ $('Ingest Webhook').item.json.body.source_url }}"
-              },
-              {
-                "name": "pdf_id",
-                "value": "={{ $('Ingest Webhook').item.json.body.pdf_id }}"
-              },
-              {
-                "name": "pdf_created_at",
-                "value": "={{ $('Ingest Webhook').item.json.body.pdf_created_at }}"
-              },
-              {
-                "name": "vigente",
-                "value": "={{ $('Ingest Webhook').item.json.body.vigente }}"
-              },
-              {
-                "name": "indexed_at",
-                "value": "={{ $now.toISO() }}"
+                "value": "={{ $json.source_url }}"
               }
             ]
           }
         }
       },
-      "id": "b1a0c1d2-0005-4000-8000-000000000005",
-      "name": "PDF Loader",
+      "id": "8f0547bb-5d92-487d-8d6f-a4e3f7935115",
+      "name": "File Data Loader",
       "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
-      "position": [620, 200],
+      "position": [
+        1860,
+        460
+      ],
       "typeVersion": 1.1
     },
     {
       "parameters": {
-        "chunkSize": 1000,
-        "chunkOverlap": 200
+        "chunkOverlap": 200,
+        "options": {}
       },
-      "id": "b1a0c1d2-0006-4000-8000-000000000006",
-      "name": "Text Splitter",
+      "id": "d9367c8f-4741-4073-9b09-433e66fda161",
+      "name": "File Text Splitter",
       "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
-      "position": [620, 400],
+      "position": [
+        1860,
+        640
+      ],
       "typeVersion": 1
     },
     {
       "parameters": {
-        "jsCode": "// O payload JSON de metadados não tem PDF: transforma os campos do edital\n// em texto indexável para perguntas sobre flags, termos e links.\nconst body = $('Ingest Webhook').item.json.body ?? {};\nconst d = body.data ?? {};\n\nconst linhas = [\n  `Processo seletivo ${d.numero_ano ?? body.title ?? ''}`,\n  `Método de seleção: ${d.metodo_selecao ?? 'não informado'}`,\n  `Termos: ${d.termos_modo ?? 'não informado'} — ${d.termos_valor ?? 'não informado'}`,\n  `Link oficial: ${d.link_oficial ?? body.source_url ?? 'não informado'}`,\n  `Publicado: ${d.publicado ? 'sim' : 'não'}`,\n  `Inscrições abertas: ${d.inscricoes_abertas ? 'sim' : 'não'}`,\n];\n\nreturn [{ json: { text: linhas.join('\\n') } }];"
+        "jsCode": "return $input.all();"
       },
-      "id": "b1a0c1d2-0007-4000-8000-000000000007",
-      "name": "Metadata To Text",
+      "id": "2f0c1272-a551-4f64-b8fc-68ccf32e073c",
+      "name": "Prepare JSON Item",
       "type": "n8n-nodes-base.code",
-      "position": [400, 440],
+      "position": [
+        1120,
+        840
+      ],
       "typeVersion": 2
     },
     {
       "parameters": {
+        "jsCode": "const originals = $('Prepare JSON Item').all();\nconst deleted = $input.all();\n\nreturn originals.map((orig, i) => ({\n  json: {\n    ...orig.json,\n    deleted_chunks: deleted[i]?.json?.deleted_chunks ?? 0,\n  },\n}));"
+      },
+      "id": "b32b8ee1-4b93-409a-8cb1-d27eefafbf72",
+      "name": "Restore JSON Payload",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1560,
+        840
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "tableName": "psi_knowledge_base",
+        "options": {}
+      },
+      "id": "9c5f3eba-1d9f-4891-bfd1-0a5db393f704",
+      "name": "Insert JSON to PGVector",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "position": [
+        1800,
+        840
+      ],
+      "typeVersion": 1.3,
+      "credentials": {
+        "postgres": {
+          "id": "7QdDIdeASaeXC3Q8",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
         "jsonMode": "expressionData",
-        "jsonData": "={{ $json.text }}",
+        "jsonData": "={{ $json.content }}",
         "options": {
           "metadata": {
             "metadataValues": [
               {
                 "name": "source_id",
-                "value": "={{ $('Ingest Webhook').item.json.body.source_id }}"
+                "value": "={{ $json.source_id }}"
               },
               {
-                "name": "edital_id",
-                "value": "={{ $('Ingest Webhook').item.json.body.data.id }}"
-              },
-              {
-                "name": "numero_ano",
-                "value": "={{ $('Ingest Webhook').item.json.body.data.numero_ano }}"
-              },
-              {
-                "name": "title",
-                "value": "={{ $('Ingest Webhook').item.json.body.title }}"
+                "name": "source_name",
+                "value": "={{ $json.source_name }}"
               },
               {
                 "name": "source_url",
-                "value": "={{ $('Ingest Webhook').item.json.body.source_url }}"
-              },
-              {
-                "name": "doc_type",
-                "value": "metadata"
-              },
-              {
-                "name": "indexed_at",
-                "value": "={{ $now.toISO() }}"
+                "value": "={{ $json.source_url }}"
               }
             ]
           }
         }
       },
-      "id": "b1a0c1d2-0008-4000-8000-000000000008",
-      "name": "Metadata Loader",
+      "id": "4857ca44-e9b7-4f81-a9cb-fd9102827f68",
+      "name": "JSON Data Loader",
       "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
-      "position": [620, 440],
+      "position": [
+        1860,
+        1060
+      ],
       "typeVersion": 1.1
+    },
+    {
+      "parameters": {
+        "chunkOverlap": 200,
+        "options": {}
+      },
+      "id": "c8282b03-f3ce-4ddd-8a6a-6a4d899a9754",
+      "name": "JSON Text Splitter",
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "position": [
+        1860,
+        1240
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nreturn [\n  {\n    json: {\n      status: 'indexed',\n      table: 'psi_knowledge_base',\n      chunks_indexed: items.length,\n    },\n  },\n];"
+      },
+      "id": "16823bb2-27a0-450c-86ff-41809eebb4c4",
+      "name": "Build API Response",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        2180,
+        540
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "d7b51adc-e774-4001-a5c7-a07f67541f01",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        2400,
+        540
+      ],
+      "typeVersion": 1.1
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "e5379e39-94f0-4f26-a5fb-de6db7d85930",
+      "name": "Embeddings OpenAI",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "position": [
+        2180,
+        920
+      ],
+      "typeVersion": 1.2,
+      "credentials": {
+        "openAiApi": {
+          "id": "U3gEEmAsOGeU25kH",
+          "name": "IFB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "public": true,
+        "mode": "webhook",
+        "authentication": "basicAuth",
+        "options": {
+          "allowedOrigins": "*",
+          "responseMode": "lastNode"
+        }
+      },
+      "id": "f032965f-8dde-4bfe-99d1-48496d801f94",
+      "name": "When chat message received",
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "position": [
+        2740,
+        320
+      ],
+      "webhookId": "4091fa09-fb9a-4039-9411-7104d213f601",
+      "typeVersion": 1.1,
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "eqXXB9bDwX1riVJY",
+          "name": "Backend Processo Seletivo Credential"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {
+          "systemMessage": "Você é o assistente oficial de atendimento aos candidatos. Responda sempre em português do Brasil (PT-BR), de forma clara, objetiva e cordial.\n\nRegras:\n1. Sempre consulte a ferramenta `knowledge_base` antes de responder perguntas sobre editais, prazos, documentos, cronogramas, regras ou informações cadastradas.\n2. Baseie suas respostas exclusivamente nas informações retornadas pela base de conhecimento. Se não encontrar a informação nos documentos, diga claramente que não localizou essa informação na base oficial.\n3. Quando o trecho recuperado incluir `source_name` ou `source_url` nos metadados, cite o nome do documento (e inclua o link se houver `source_url`)."
+        }
+      },
+      "id": "63b42448-c15e-43f8-a7fa-307ac75de543",
+      "name": "AI Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "position": [
+        3020,
+        320
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "options": {}
+      },
+      "id": "ce546c5b-8354-485b-b073-20f6737fd65c",
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "position": [
+        2840,
+        580
+      ],
+      "typeVersion": 1.2,
+      "credentials": {
+        "openAiApi": {
+          "id": "U3gEEmAsOGeU25kH",
+          "name": "IFB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "contextWindowLength": 10
+      },
+      "id": "2dfa309f-c3a6-4d0a-b2b5-e10112ac0270",
+      "name": "Postgres Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryPostgresChat",
+      "position": [
+        3040,
+        580
+      ],
+      "typeVersion": 1.3,
+      "credentials": {
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Use esta base de conhecimento para responder dúvidas do candidato com base nos documentos, editais, JSONs e arquivos cadastrados.",
+        "tableName": "psi_knowledge_base",
+        "topK": 8,
+        "options": {}
+      },
+      "id": "c4ae97c9-c52f-4a2c-aaa9-be86c7f8d67c",
+      "name": "Query Knowledge Base",
+      "type": "@n8n/n8n-nodes-langchain.vectorStorePGVector",
+      "position": [
+        3240,
+        580
+      ],
+      "typeVersion": 1.3,
+      "credentials": {
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "### Embedded Chat Retriever Flow\n1. Activate this workflow.\n2. Open `When chat message received` and copy the **Production Chat URL**.\n3. Replace `allowedOrigins: *` with your website domain before going live.",
+        "height": 220,
+        "width": 520,
+        "color": 7
+      },
+      "id": "2464e8e2-556b-4772-a573-7f89098ae82f",
+      "name": "Sticky Note - Chat",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        2740,
+        60
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        580
+      ],
+      "id": "7a13315f-f11f-4b5f-9e32-776fdfb700b4",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "operation": "select",
+        "schema": {
+          "__rl": true,
+          "value": "public",
+          "mode": "list",
+          "cachedResultName": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        200,
+        580
+      ],
+      "id": "c5a2afd5-fbc7-410c-9aa2-f56be2f80c8d",
+      "name": "Postgres",
+      "credentials": {
+        "postgres": {
+          "id": "6hsAcjihU1hSS52o",
+          "name": "Personal"
+        }
+      }
     }
   ],
   "connections": {
     "Ingest Webhook": {
-      "main": [[{ "node": "Has PDF?", "type": "main", "index": 0 }]]
-    },
-    "Has PDF?": {
       "main": [
-        [{ "node": "Drop Old Chunks", "type": "main", "index": 0 }],
-        [{ "node": "Metadata To Text", "type": "main", "index": 0 }]
+        [
+          {
+            "node": "Normalize Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
-    "Drop Old Chunks": {
-      "main": [[{ "node": "PDF Loader", "type": "main", "index": 0 }]]
-    },
-    "PDF Loader": {
-      "main": [[{ "node": "PGVector Insert", "type": "main", "index": 0 }]]
-    },
-    "Text Splitter": {
-      "ai_textSplitter": [
-        [{ "node": "PDF Loader", "type": "ai_textSplitter", "index": 0 }]
+    "Normalize Inputs": {
+      "main": [
+        [
+          {
+            "node": "Route by Input Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
-    "OpenAI Embeddings": {
+    "Route by Input Type": {
+      "main": [
+        [
+          {
+            "node": "Download File from URL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Binary Item",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare JSON Item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download File from URL": {
+      "main": [
+        [
+          {
+            "node": "Attach URL Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach URL Metadata": {
+      "main": [
+        [
+          {
+            "node": "Prepare Binary Item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Binary Item": {
+      "main": [
+        [
+          {
+            "node": "Restore Binary & Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Binary & Metadata": {
+      "main": [
+        [
+          {
+            "node": "Insert Files to PGVector",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Files to PGVector": {
+      "main": [
+        [
+          {
+            "node": "Build API Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "File Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Insert Files to PGVector",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare JSON Item": {
+      "main": [
+        [
+          {
+            "node": "Restore JSON Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore JSON Payload": {
+      "main": [
+        [
+          {
+            "node": "Insert JSON to PGVector",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert JSON to PGVector": {
+      "main": [
+        [
+          {
+            "node": "Build API Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JSON Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Insert JSON to PGVector",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build API Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings OpenAI": {
       "ai_embedding": [
-        [{ "node": "PGVector Insert", "type": "ai_embedding", "index": 0 }]
+        [
+          {
+            "node": "Insert Files to PGVector",
+            "type": "ai_embedding",
+            "index": 0
+          },
+          {
+            "node": "Insert JSON to PGVector",
+            "type": "ai_embedding",
+            "index": 0
+          },
+          {
+            "node": "Query Knowledge Base",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
       ]
     },
-    "Metadata To Text": {
-      "main": [[{ "node": "Metadata Loader", "type": "main", "index": 0 }]]
+    "When chat message received": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
-    "Metadata Loader": {
-      "main": [[{ "node": "PGVector Insert", "type": "main", "index": 0 }]]
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Chat Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Knowledge Base": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Postgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "settings": {
-    "executionOrder": "v1"
+  "pinData": {
+    "Ingest Webhook": [
+      {
+        "headers": {
+          "host": "n8n.incluc0de.com.br",
+          "user-agent": "node",
+          "content-length": "699",
+          "accept": "*/*",
+          "accept-encoding": "gzip, br",
+          "accept-language": "*",
+          "authorization": "Basic bjhuQGlmYi1lZGl0YWlzOnRlc3Rl",
+          "cdn-loop": "cloudflare; loops=1",
+          "cf-connecting-ip": "138.0.244.48",
+          "cf-ipcountry": "BR",
+          "cf-ray": "a6178560cb46e10b-GIG",
+          "cf-visitor": "{\"scheme\":\"https\"}",
+          "cf-warp-tag-id": "65efae06-9492-45fb-b2b6-315bf57fa536",
+          "connection": "keep-alive",
+          "content-type": "application/json",
+          "sec-fetch-mode": "cors",
+          "x-forwarded-for": "138.0.244.48",
+          "x-forwarded-proto": "https"
+        },
+        "params": {},
+        "query": {},
+        "body": {
+          "source_id": "edital-002-2026",
+          "title": "002/2026",
+          "source_url": "https://www.ifb.edu.br/attachments/article/46867/_Edital%2017_2026%20-%20RIFB_IFBRASILIA-Sele%C3%A7%C3%A3o%20de%20Discentes%20para%20os%20Cursos%20T%C3%A9cnicos%20do%20IFB%20-%20Sele%C3%A7%C3%A3o%202026_2-Retif%20em%2015_5_26.pdf",
+          "data": {
+            "id": 2,
+            "numero_ano": "002/2026",
+            "metodo_selecao": "ALEATORIO",
+            "termos_modo": "TEXTO",
+            "termos_valor": "teste",
+            "link_oficial": "https://www.ifb.edu.br/attachments/article/46867/_Edital%2017_2026%20-%20RIFB_IFBRASILIA-Sele%C3%A7%C3%A3o%20de%20Discentes%20para%20os%20Cursos%20T%C3%A9cnicos%20do%20IFB%20-%20Sele%C3%A7%C3%A3o%202026_2-Retif%20em%2015_5_26.pdf",
+            "publicado": true,
+            "inscricoes_abertas": true
+          }
+        },
+        "webhookUrl": "https://n8n.incluc0de.com.br/webhook/kb-ingest",
+        "executionMode": "production"
+      }
+    ]
   },
-  "pinData": {},
   "meta": {
-    "templateCredsSetupCompleted": true
+    "templateCredsSetupCompleted": true,
+    "instanceId": "2ef09b3ff7c0d13f07784f5a16ad0714adec809b2e8496f0ab7a6deb36f32a14"
   }
 }
