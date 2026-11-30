@@ -3,6 +3,12 @@
 import { useEffect, useState } from "react";
 import { Tabs } from "../../../components/Tabs";
 import { useToast } from "../../../components/ToastProvider";
+import { FaixasSmEditor } from "../../../components/FaixasSmEditor";
+import { CursosEditor } from "../../../components/CursosEditor";
+import { TiposDocumentoBaseEditor } from "../../../components/TiposDocumentoBaseEditor";
+import { TemplatesBibliotecaEditor } from "../../../components/TemplatesBibliotecaEditor";
+import { CarrosselEditor } from "../../../components/CarrosselEditor";
+import { LembretesNotificacaoEditor } from "../../../components/LembretesNotificacaoEditor";
 import {
   DEFAULT_SETTINGS,
   loadSettings,
@@ -11,15 +17,20 @@ import {
 } from "../../../lib/settings";
 
 const TAB_ITEMS = [
+  { id: "docs-base", label: "Docs base" },
+  { id: "faixas", label: "Faixas SM" },
+  { id: "templates", label: "Templates" },
+  { id: "carrossel", label: "Carrossel" },
+  { id: "lembretes", label: "Lembretes" },
   { id: "geral", label: "Geral" },
-  { id: "notificacoes", label: "Notificações" },
+  { id: "notificacoes", label: "Canais (local)" },
   { id: "seguranca", label: "Segurança" },
   { id: "sistema", label: "Sistema" },
 ];
 
 export default function ConfiguracoesPage() {
   const { push } = useToast();
-  const [tab, setTab] = useState("geral");
+  const [tab, setTab] = useState("docs-base");
   const [settings, setSettings] = useState<AdminSettings>(DEFAULT_SETTINGS);
 
   useEffect(() => {
@@ -36,7 +47,8 @@ export default function ConfiguracoesPage() {
       <div>
         <h1 className="text-2xl font-semibold text-slate-900">Configurações</h1>
         <p className="text-sm text-slate-500">
-          Preferências do console (persistência temporária em localStorage)
+          Preferências globais — docs base, faixas SM, templates, carrossel e
+          lembretes via API; demais abas ainda em localStorage.
         </p>
       </div>
 
@@ -44,6 +56,17 @@ export default function ConfiguracoesPage() {
         <Tabs tabs={TAB_ITEMS} active={tab} onChange={setTab} />
 
         <div className="mt-6 space-y-4">
+          {tab === "cursos" ? <CursosEditor /> : null}
+          {tab === "docs-base" ? <TiposDocumentoBaseEditor /> : null}
+
+          {tab === "faixas" ? <FaixasSmEditor /> : null}
+
+          {tab === "templates" ? <TemplatesBibliotecaEditor /> : null}
+
+          {tab === "carrossel" ? <CarrosselEditor /> : null}
+
+          {tab === "lembretes" ? <LembretesNotificacaoEditor /> : null}
+
           {tab === "geral" ? (
             <>
               <Field label="Nome do Site">
@@ -153,7 +176,8 @@ export default function ConfiguracoesPage() {
                       ...settings,
                       seguranca: {
                         ...settings.seguranca,
-                        max_inscricoes_por_candidato: Number(e.target.value) || 1,
+                        max_inscricoes_por_candidato:
+                          Number(e.target.value) || 1,
                       },
                     })
                   }
@@ -186,7 +210,8 @@ export default function ConfiguracoesPage() {
                       ...settings,
                       sistema: {
                         ...settings.sistema,
-                        ambiente: e.target.value as AdminSettings["sistema"]["ambiente"],
+                        ambiente: e.target
+                          .value as AdminSettings["sistema"]["ambiente"],
                       },
                     })
                   }
@@ -200,7 +225,10 @@ export default function ConfiguracoesPage() {
                 <button
                   type="button"
                   onClick={() =>
-                    push("Exportar Backup ainda não conectado ao backend.", "info")
+                    push(
+                      "Exportar Backup ainda não conectado ao backend.",
+                      "info",
+                    )
                   }
                   className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm hover:bg-slate-50"
                 >
@@ -218,15 +246,17 @@ export default function ConfiguracoesPage() {
           ) : null}
         </div>
 
-        <div className="mt-6 flex justify-end">
-          <button
-            type="button"
-            onClick={persist}
-            className="rounded-lg bg-[#2563eb] px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
-          >
-            Salvar Configurações
-          </button>
-        </div>
+        {tab !== "faixas" && tab !== "docs-base" ? (
+          <div className="mt-6 flex justify-end">
+            <button
+              type="button"
+              onClick={persist}
+              className="rounded-lg bg-[#2563eb] px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+              Salvar Configurações
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

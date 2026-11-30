@@ -61,6 +61,28 @@ export class UserService {
     return user;
   }
 
+  /** Lookup by CPF digits only (ignores `.` / `-` in stored value). */
+  async findByCpf(cpf: string): Promise<User> {
+    const digits = cpf.replace(/\D/g, '');
+    if (!digits) {
+      throw new NotFoundException(`Usuário com CPF inválido`);
+    }
+    const user = await this.userRepository
+      .createQueryBuilder('usuario')
+      .addSelect('usuario.senha')
+      .leftJoinAndSelect('usuario.enderecos', 'enderecos')
+      .where(
+        `regexp_replace(usuario."CPF", '[^0-9]', '', 'g') = :digits`,
+        { digits },
+      )
+      .getOne();
+
+    if (!user) {
+      throw new NotFoundException(`Usuário com CPF '${digits}' não encontrado`);
+    }
+    return user;
+  }
+
   async findById(id: number): Promise<User> {
     const user = await this.userRepository.findOne({
       where: { id },
@@ -84,9 +106,25 @@ export class UserService {
     }
 
     if (endereco) {
-      user.enderecos = [endereco as never];
+      const existing = user.enderecos?.[0];
+      if (existing) {
+        // Atualiza o endereço existente no lugar, preservando id e id_usuario
+        // (evita INSERT órfão com id_usuario NULL → 500).
+        Object.assign(existing, endereco);
+      } else {
+        // Novo endereço: define a FK para o cascade insert não falhar.
+        user.enderecos = [{ ...endereco, id_usuario: id } as never];
+      }
     }
 
+    await this.userRepository.save(user);
+    return this.findById(id);
+  }
+
+  /** REQ-2.8: desabilitar o acesso bloqueia o login sem tocar nas inscrições. */
+  async setAtivo(id: number, ativo: boolean): Promise<User> {
+    const user = await this.findById(id);
+    user.ativo = ativo;
     await this.userRepository.save(user);
     return this.findById(id);
   }

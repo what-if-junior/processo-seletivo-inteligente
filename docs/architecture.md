@@ -38,13 +38,13 @@ flowchart LR
 | Admin web | Next.js 15 (standalone) | 3000 | `apps/admin-web` |
 | Candidate PWA | Next.js 15 (standalone) + next-pwa | 3001 | `apps/candidate-app` |
 | Backend | NestJS 11 + TypeORM | 5005 | `apps/backend` |
-| Banco | Postgres 16.2 | 5432 | `database/*.sql` |
+| Banco | Postgres 16.2 + pgvector | 5432 | `database/*.sql` |
 | Admin DB | pgAdmin 4 (profile `tools`) | 5050 | imagem oficial |
 | Tipos | `@repo/types` | — | `packages/types` |
 
 ### Regra de rede (importante)
 
-- **Server-side dentro dos containers** admin-web / candidate-app usa `API_URL=http://backend:5005` (nome do serviço na rede Docker).
+- **Server-side dentro dos containers** admin-web / candidate-app usa `BACKEND_SERVICE_URL=http://backend:5005` (nome do serviço na rede Docker).
 - **Browser** usa `NEXT_PUBLIC_API_URL=http://localhost:5005`.
 - `localhost` dentro do container apontaria para o próprio container — por isso a distinção.
 - Backend `WEB_ORIGIN` deve incluir `http://localhost:3000,http://localhost:3001`.
@@ -76,9 +76,13 @@ Definidos em `packages/types/src/db-enums.ts` com valores **idênticos** ao SQL:
 
 | Enum TS | Tipo Postgres | Valores |
 | --- | --- | --- |
-| `StatusCandidatura` | `status_candidatura` | inscricao_recebida, pre_selecionado, analise_documental, aprovado, reprovado |
+| `MetodoSelecao` | `metodo_selecao` | ALEATORIO, MERITO, HIBRIDO |
+| `MeritoTipo` | `merito_tipo` | HISTORICO_ESCOLAR, NOTA_ENEM, PROVA_ESPECIFICA |
+| `TermosModo` | `termos_modo` | PDF, URL, TEXTO |
+| `TurnoOferta` | `turno` | MATUTINO, VESPERTINO, NOTURNO, INTEGRAL |
+| `StatusCandidatura` | `status_candidatura` | inscricao_recebida, pre_selecionado, analise_documental, aprovado, reprovado, cancelada, desclassificada |
 | `TipoIngresso` | `tipo_ingresso` | sisu, sorteio, ordem_chegada, analise_curricular, transferencia |
-| `TipoVagaCandidatura` | `tipo_vaga` | AC, PCD, PII, escola_publica |
+| `TipoVagaCandidatura` | `tipo_vaga` | AC, PPI, PCD, ESCOLA_PUBLICA, BAIXA_RENDA |
 | `TipoEtapaProcesso` | `etapa_processo` | periodo_inscricoes … encerrado |
 | `ResultadoEtapa` | `resultado_etapa` | aprovado, reprovado, pendente |
 | `StatusRecurso` | `status_recurso` | aberto, em_analise, deferido, indeferido |
@@ -100,13 +104,25 @@ Todos os controllers são anotados com `@ApiTags` / `@ApiOperation`; Swagger em 
 | user | GET | `/user` | JWT | Lista usuários com endereços |
 | user | GET | `/user/:id` | JWT | Usuário por id |
 | user | PATCH/DELETE | `/user/:id` | JWT | Atualiza / remove |
-| cursos | GET | `/cursos` | público | Lista cursos |
+| cursos | GET | `/cursos` | público | Catálogo de cursos (slim) |
 | cursos | GET | `/cursos/:id` | público | Curso por id |
-| cursos | GET | `/cursos/:id/candidaturas` | JWT | Candidaturas do curso |
-| cursos | POST/PATCH/DELETE | `/cursos[/:id]` | JWT | CRUD |
-| candidaturas | GET | `/candidaturas` | JWT | Lista com usuário + curso |
+| cursos | POST/PATCH/DELETE | `/cursos[/:id]` | JWT | CRUD catálogo |
+| editais | GET | `/editais` | público | Lista **publicados** (`?inscricoes_abertas`) |
+| editais | GET | `/editais/:id` | público | Edital publicado + ofertas; rascunho → 404 |
+| editais | GET | `/editais/:id/arquivos/vigente` | público | PDF vigente (último); só se publicado |
+| editais | GET | `/editais/gestao` | JWT | Lista todos (filtros `publicado`, `inscricoes_abertas`) |
+| editais | GET | `/editais/gestao/:id` | JWT | Detalhe inclusive rascunho |
+| editais | POST | `/editais/:id/arquivos` | JWT | Upload PDF (multipart `arquivo`); último = vigente |
+| editais | GET | `/editais/:id/arquivos` | JWT | Histórico de PDFs (metadados + `vigente`) |
+| editais | GET | `/editais/:id/arquivos/:arquivoId` | JWT | Download PDF do histórico |
+| editais | POST/PATCH/DELETE | `/editais[/:id]` | JWT | CRUD; termos um modo PDF\|URL\|TEXTO; publicar exige PDF |
+| ofertas | GET | `/ofertas` | público | Catálogo de inscrição (`?abertas=true`, filtros id_*) |
+| ofertas | GET | `/ofertas/:id` | público | Oferta + edital/curso/campus/cotas |
+| ofertas | GET | `/ofertas/:id/candidaturas` | JWT | Candidaturas da oferta |
+| ofertas | POST/PATCH/DELETE | `/ofertas[/:id]` | JWT | CRUD oferta (edital×curso×campus×turno) |
+| candidaturas | GET | `/candidaturas` | JWT | Lista com usuário + oferta (curso/campus) |
 | candidaturas | GET | `/candidaturas/:id` | JWT | Detalhe com documentos, etapas, recursos |
-| candidaturas | POST | `/candidaturas` | JWT | Cria (bloqueia inscrição duplicada) |
+| candidaturas | POST | `/candidaturas` | JWT | Cria (bloqueia inscrição ativa duplicada por edital) |
 | documentos | GET | `/documentos?candidatura=:id` | JWT | Lista / por candidatura |
 | documentos | GET | `/documentos/:id` | JWT | Detalhe (sem binário) |
 | gestores | GET | `/gestores`, `/gestores/:id` | JWT | Gestor + usuário |
@@ -127,8 +143,10 @@ Todos os controllers são anotados com `@ApiTags` / `@ApiOperation`; Swagger em 
 
 ### Regras de negócio já cobertas
 
-- **RS02 — inscrição única:** índice único `(id_usuario, id_curso)` +
-  verificação em `CandidaturasService.create` (trata violação `23505`).
+- **RS02 — inscrição única:** partial unique `(id_usuario, id_edital)` onde status
+  ativo + verificação em `CandidaturasService.create` (trata violação `23505`).
+  Superfície de inscrição pública: `GET /ofertas?abertas=true` (edital pai + curso/campus).
+  `/cursos` é só o catálogo slim (nome/eixo/área), sem candidaturas aninhadas.
 - **CPF único / email único:** índices em `03_auth.sql`.
 
 ---
@@ -167,8 +185,9 @@ flowchart TB
 | `PORT` | porta do Nest (5005) |
 | `JWT_SECRET_TO_SIGN` / `SECRET_OR_KEY` | assinatura / validação JWT |
 | `WEB_ORIGIN` | origens CORS (lista separada por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
-| `API_URL` | base usada pelo admin-web server-side (`http://backend:5005`) |
-| `NEXT_PUBLIC_API_URL` | base usada pelo browser (`http://localhost:5005`) |
+| `BACKEND_SERVICE_URL` | base usada pelo admin-web server-side, na rede Docker (`http://backend:5005`) |
+| `NEXT_PUBLIC_API_URL` | base do backend vista pelo **browser** (`http://localhost:5005`); inlinada no bundle em tempo de build |
+| `API_URL` | valor **runtime** devolvido por `GET /api/config` e preferido pelo browser; o compose o preenche com `NEXT_PUBLIC_API_URL` |
 
 ### Como subir
 
@@ -176,11 +195,15 @@ flowchart TB
 cp .env.sample .env
 docker compose up --build            # db + backend + admin-web
 docker compose --profile tools up    # inclui pgAdmin
-docker compose down -v               # reseta o volume (necessário ao mudar SQL)
+docker compose down                  # para os containers (mantém o volume)
+docker compose down -v               # APAGA o volume postgres-data, ou seja, o banco
 ```
 
-> **Init scripts só rodam em volume vazio.** Ao alterar qualquer arquivo em
-> `database/`, rode `docker compose down -v` antes de subir de novo.
+> **Init scripts só rodam em volume vazio.** Ao mudar o schema, **não** recrie o
+> volume por causa disso: adicione um `database/NN_*.sql` e aplique com
+> `npm run db:migrate`, que mantém o ledger `public.schema_migrations`. O
+> `down -v` é destrutivo — reserve-o para descartar um banco **local** de
+> desenvolvimento. Em um servidor ele apaga os dados de produção.
 
 > **Ambiente atual:** o `docker` não está disponível nesta distro WSL — ative a
 > integração WSL no Docker Desktop para executar a verificação Docker.

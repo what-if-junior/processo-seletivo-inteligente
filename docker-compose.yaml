@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:16.2
+    # pgvector/pgvector é a imagem oficial do Postgres com a extensão `vector`
+    # pré-instalada — necessária para database/23_w34_knowledge_base.sql.
+    image: pgvector/pgvector:pg16
     ports:
       - "5432:5432"
     volumes:
@@ -14,27 +16,28 @@ services:
       retries: 10
 
   backend:
+    image: ${REGISTRY}-backend:${IMAGE_TAG}
     build:
       context: .
       dockerfile: Dockerfile
       target: backend
     ports:
-      - "5005:5005"
+      - "${BACKEND_PORT}:${BACKEND_PORT}"
     depends_on:
       postgres:
         condition: service_healthy
     env_file: .env
     environment:
-      PORT: 5005
+      PORT: ${BACKEND_PORT}
       DATABASE_HOST: postgres
-      WEB_ORIGIN: http://localhost:3000,http://localhost:3001
+      WEB_ORIGIN: ${WEB_ORIGIN}
     healthcheck:
       test:
         [
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:5005/api').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+          "fetch('http://127.0.0.1:${BACKEND_PORT}/api').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
       interval: 10s
       timeout: 5s
@@ -42,40 +45,75 @@ services:
       start_period: 20s
 
   admin-web:
+    image: ${REGISTRY}-admin-web:${IMAGE_TAG}
     build:
       context: .
       dockerfile: Dockerfile
       target: admin-web
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:5005
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
     ports:
       - "3000:3000"
     depends_on:
       backend:
         condition: service_healthy
     environment:
-      API_URL: http://backend:5005
-      NEXT_PUBLIC_API_URL: http://localhost:5005
+      BACKEND_SERVICE_URL: ${BACKEND_SERVICE_URL}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      # Lida em runtime por /api/config — corrige a URL do browser sem rebuild.
+      API_URL: ${NEXT_PUBLIC_API_URL}
       PORT: 3000
       HOSTNAME: 0.0.0.0
+    # Liveness do servidor Next. Bate em /api/config (force-dynamic, sem
+    # dependência do backend) e não em /, cujo SSR chama a API — assim o gate
+    # de deploy não fica acoplado ao estado do backend.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/config').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   candidate-app:
+    image: ${REGISTRY}-candidate-app:${IMAGE_TAG}
     build:
       context: .
       dockerfile: Dockerfile
       target: candidate-app
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:5005
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+        NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
     ports:
       - "3001:3001"
     depends_on:
       backend:
         condition: service_healthy
     environment:
-      API_URL: http://backend:5005
-      NEXT_PUBLIC_API_URL: http://localhost:5005
+      BACKEND_SERVICE_URL: ${BACKEND_SERVICE_URL}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      API_URL: ${NEXT_PUBLIC_API_URL}
+      NEXT_PUBLIC_VAPID_PUBLIC_KEY: ${NEXT_PUBLIC_VAPID_PUBLIC_KEY}
       PORT: 3001
       HOSTNAME: 0.0.0.0
+    # Mesmo gate do admin-web, na porta do candidate-app.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/config').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   pgadmin:
     profiles: ["tools"]

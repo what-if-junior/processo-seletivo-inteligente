@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiBody,
   ApiOperation,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -18,6 +19,7 @@ import { UserService } from './user.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { Public } from '../auth/decorators/public.decorator';
+import { Roles } from '../auth/decorators/roles.decorator';
 
 @ApiTags('user')
 @Controller('user')
@@ -34,6 +36,7 @@ export class UserController {
   }
 
   @Get()
+  @Roles('gestor')
   @ApiBearerAuth()
   @ApiUnauthorizedResponse({ description: 'JWT ausente ou inválido' })
   @ApiOperation({ summary: 'Lista usuários com endereços (requer JWT)' })
@@ -58,6 +61,28 @@ export class UserController {
     @Body() updateUserDto: UpdateUserDto,
   ) {
     return this.userService.update(id, updateUserDto);
+  }
+
+  @Patch(':id/ativo')
+  @Roles('gestor')
+  @ApiBearerAuth()
+  @ApiUnauthorizedResponse({ description: 'JWT ausente ou inválido' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['ativo'],
+      properties: { ativo: { type: 'boolean' } },
+    },
+  })
+  @ApiOperation({
+    summary:
+      'Habilita/desabilita o acesso do usuário (requer JWT). As inscrições são mantidas.',
+  })
+  setAtivo(
+    @Param('id', ParseIntPipe) id: number,
+    @Body('ativo') ativo: boolean,
+  ) {
+    return this.userService.setAtivo(id, ativo !== false);
   }
 
   @Delete(':id')

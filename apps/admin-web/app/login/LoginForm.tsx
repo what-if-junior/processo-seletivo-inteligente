@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { login } from "../../lib/auth";
-import { ApiError, isAuthenticatedClient } from "../../lib/api";
+import { ApiError, getApiBaseUrl, isAuthenticatedClient } from "../../lib/api";
 
 export default function LoginForm() {
   const router = useRouter();
@@ -32,8 +32,14 @@ export default function LoginForm() {
           `Falha no login (HTTP ${err.status}). Use o seed admin@teste.com / admin123 se a API estiver no ar.`,
         );
       } else {
+        // fetch() rejeitou: sem resposta HTTP. Quase sempre é URL de build
+        // errada, CORS ou porta fechada — mostre a URL real para diagnóstico.
+        const base = getApiBaseUrl();
+        const detail = err instanceof Error ? err.message : String(err);
         setError(
-          "Não foi possível autenticar. Verifique se a API está acessível em NEXT_PUBLIC_API_URL.",
+          `Não foi possível autenticar. A API respondeu em ${base}/auth/login? ` +
+            `Falha de rede: ${detail}. ` +
+            `Verifique NEXT_PUBLIC_API_URL (inlinada no build), CORS (WEB_ORIGIN) e se a porta está aberta.`,
         );
       }
     } finally {
