@@ -185,8 +185,9 @@ flowchart TB
 | `PORT` | porta do Nest (5005) |
 | `JWT_SECRET_TO_SIGN` / `SECRET_OR_KEY` | assinatura / validação JWT |
 | `WEB_ORIGIN` | origens CORS (lista separada por vírgula; ex: `http://localhost:3000,http://localhost:3001`) |
-| `API_URL` | base usada pelo admin-web server-side (`http://backend:5005`) |
-| `NEXT_PUBLIC_API_URL` | base usada pelo browser (`http://localhost:5005`) |
+| `BACKEND_SERVICE_URL` | base usada pelo admin-web server-side, na rede Docker (`http://backend:5005`) |
+| `NEXT_PUBLIC_API_URL` | base do backend vista pelo **browser** (`http://localhost:5005`); inlinada no bundle em tempo de build |
+| `API_URL` | valor **runtime** devolvido por `GET /api/config` e preferido pelo browser; o compose o preenche com `NEXT_PUBLIC_API_URL` |
 
 ### Como subir
 
@@ -194,11 +195,15 @@ flowchart TB
 cp .env.sample .env
 docker compose up --build            # db + backend + admin-web
 docker compose --profile tools up    # inclui pgAdmin
-docker compose down -v               # reseta o volume (necessário ao mudar SQL)
+docker compose down                  # para os containers (mantém o volume)
+docker compose down -v               # APAGA o volume postgres-data, ou seja, o banco
 ```
 
-> **Init scripts só rodam em volume vazio.** Ao alterar qualquer arquivo em
-> `database/`, rode `docker compose down -v` antes de subir de novo.
+> **Init scripts só rodam em volume vazio.** Ao mudar o schema, **não** recrie o
+> volume por causa disso: adicione um `database/NN_*.sql` e aplique com
+> `npm run db:migrate`, que mantém o ledger `public.schema_migrations`. O
+> `down -v` é destrutivo — reserve-o para descartar um banco **local** de
+> desenvolvimento. Em um servidor ele apaga os dados de produção.
 
 > **Ambiente atual:** o `docker` não está disponível nesta distro WSL — ative a
 > integração WSL no Docker Desktop para executar a verificação Docker.

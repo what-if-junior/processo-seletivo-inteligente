@@ -36,15 +36,24 @@ aplica as migrações pendentes e recria os containers com health gate.
 
 Regras que esse fluxo garante — não as quebre:
 
-- **Um único publicador de `:latest`.** Os workflows do branch `main` estão
-  aposentados (`workflow_dispatch` apenas). Publicar `:latest` a partir do
-  `main` já sobrescreveu as imagens boas de produção uma vez.
+- **Um único publicador de `:latest` — neste branch.** `docker-publish.yml` é o
+  único workflow que publica `:latest` e o único que faz deploy. **Mas o `main`
+  ainda tem `vultr-deploy.yml` armado em `push: [main]`, e `main` está 427
+  arquivos atrás deste branch** (3 arquivos em `database/` contra 29, sem
+  `docker-compose.prod.yaml`, sem `scripts/`): qualquer push ao `main` publica
+  `:latest` a partir daquele código antigo e derruba a produção. Foi exatamente
+  essa a causa da queda. Antes de voltar a commitar em `main`, aposente também
+  esse workflow (`workflow_dispatch` apenas).
 - **O Postgres nunca é recriado pelo deploy.** O script só toca em `backend`,
   `admin-web` e `candidate-app` (`--no-deps`), nunca roda `down`, e muito menos
   `down -v`.
 - **Migrações são aditivas.** Mudança de schema = um novo arquivo
-  `database/NN_*.sql` (número ainda não usado). O ledger aplica apenas o que
-  falta, cada arquivo em transação própria, depois de um `pg_dump`.
+  `database/NN_*.sql` com um número ainda livre — hoje o próximo é `27_`. A ordem
+  de aplicação é **lexical**, não numérica, e `10_` e `23_` já são compartilhados
+  por dois arquivos cada: repetir um número faz o arquivo novo entrar *no meio*
+  dos existentes. O ledger aplica apenas o que falta, cada arquivo em transação
+  própria, depois de um `pg_dump`. Passo a passo em
+  [Adicionar uma migração](#adicionar-uma-migração).
 - **Falha faz rollback.** As imagens em execução são registradas antes do
   `pull`; se o health gate falhar, elas voltam para `:latest` e os containers
   são recriados. O `docker image prune` só roda depois do gate passar.
@@ -52,9 +61,36 @@ Regras que esse fluxo garante — não as quebre:
   manual é re-executar o workflow (`workflow_dispatch`) no último commit bom de
   `db/extra-schemas`, que reconstrói `:latest`.
 
-Se o deploy abortar dizendo que o ledger está vazio mas o banco tem tabelas,
-rode **uma vez** o baseline descrito em
+Se o deploy abortar com `FATAL: this database has N tables ... but the migration
+ledger is empty`, é um banco com schema mas sem ledger — em geral porque o volume
+foi recriado. Rode **uma vez** o baseline descrito em
 [Aplicar mudanças de schema](#aplicar-mudanças-de-schema-em-um-banco-existente).
+
+#### Adicionar uma migração
+
+O ciclo completo de uma mudança de schema em produção:
+
+1. Crie `database/<número livre>_<descrição>.sql`. Hoje o próximo é `27`; não
+   reutilize um número já existente (ver a nota de colisão acima).
+2. Commit e push para `db/extra-schemas`.
+3. O deploy faz o resto: backup, aplica os arquivos pendentes (na prática, só o
+   novo) na mesma transação do registro no ledger, `pull` das imagens e recriação
+   dos containers com health gate. Nada de rodar SQL à mão no servidor.
+
+A etapa `5/8` imprime o estado do ledger a cada execução:
+
+```text
+  0 pendente(s) de 23 arquivo(s)
+```
+
+`pendente` é o que será aplicado nesta execução. Um arquivo já registrado **nunca
+roda de novo** — mesmo que o conteúdo mude, porque o checksum gravado no ledger
+não é comparado depois. Por isso a regra é: nunca edite um `NN_*.sql` já
+aplicado, corrija com um arquivo novo.
+
+Os seeds (`02_`, `05_`, `07_`, `09_`, `11_`, `99_`) ficam de fora do deploy; para
+recriar o usuário de desenvolvimento veja
+[Recriar o usuário admin](#recriar-o-usuário-admin-login-401-após-recriar-o-volume).
 
 #### Variáveis obrigatórias no `.env` do servidor
 
@@ -138,6 +174,10 @@ esses arquivos quando o volume está **vazio**. Em um banco já existente, use o
 script de migração — ele mantém um ledger em `public.schema_migrations` e aplica
 apenas os arquivos pendentes, em ordem lexical:
 
+> **Em produção isso é automático.** O deploy já roda `./scripts/apply-sql.sh`
+> (etapa `5/8`). Os comandos abaixo são o caminho **manual**: desenvolvimento
+> local, reparo de um banco, ou operação fora do pipeline.
+
 ```bash
 npm run db:status      # mostra aplicados e pendentes
 npm run db:migrate:dry # lista o que seria aplicado
@@ -152,10 +192,28 @@ Os arquivos de seed (`02_`, `05_`, `07_`, `09_`, `11_`, `99_`) são pulados por
 padrão; use `--include-seeds` para incluí-los. Para aplicar um único arquivo:
 `./scripts/apply-sql.sh --file 26_w34_webhook_logs.sql`.
 
-> **Banco já populado sem ledger?** Na primeira execução todos os arquivos
-> aparecem como pendentes. Se o schema já está completo, rode
-> `npm run db:baseline` para marcá-los como aplicados **sem executá-los** — e
-> depois `npm run db:migrate` aplica só o que realmente falta.
+> **Banco com tabelas mas sem ledger?** No `--status` todos os arquivos aparecem
+> como pendentes, e `01_schemas.sql` **não** é idempotente (`CREATE TYPE` /
+> `CREATE TABLE` sem `IF NOT EXISTS`) — reaplicá-lo sobre um schema existente
+> falha no meio do arquivo. É o que acontece quando o volume `postgres-data` é
+> recriado: os arquivos de `database/` rodam na inicialização e criam o schema,
+> mas **não** escrevem no ledger.
+>
+> Registre o que já existe, sem executar nada:
+>
+> ```bash
+> DATABASE_USER=candidato DATABASE_NAME=processo_seletivo ./scripts/apply-sql.sh --baseline
+> ```
+>
+> Localmente, o equivalente é `npm run db:baseline`. No servidor rode o script
+> direto, como acima — é o comando que o próprio deploy imprime no erro, e ele
+> não depende do Node, só do `docker compose` para falar com o Postgres.
+>
+> O baseline marca só os arquivos de schema; os seeds ficam de fora, como no
+> deploy. Depois dele o ledger fica correto de forma **permanente**: só é preciso
+> refazer se o volume for recriado de novo. O deploy se recusa a continuar nesse
+> estado (`FATAL: ... ledger is empty`) justamente para não reaplicar
+> `01_schemas.sql` sobre dados vivos — em vez de tentar adivinhar.
 
 ### Recriar o usuário admin (login 401 após recriar o volume)
 
