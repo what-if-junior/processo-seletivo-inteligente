@@ -57,8 +57,8 @@ export class CandidaturasController {
     @Query('usuario') usuario?: string,
     @Query('protocolo') protocolo?: string,
   ) {
-    const role = (req.user as { role?: string } | undefined)?.role;
-    const isGestor = role === 'gestor';
+    const user = req.user as { sub?: number; role?: string } | undefined;
+    const isGestor = user?.role === 'gestor';
     if (protocolo != null && protocolo !== '') {
       if (!isGestor) {
         throw new ForbiddenException(
@@ -69,7 +69,18 @@ export class CandidaturasController {
       return found ? [found] : [];
     }
     if (usuario != null && usuario !== '') {
-      return this.candidaturasService.findByUsuario(Number(usuario));
+      const idAlvo = Number(usuario);
+      // Guarda de posse (IDOR): o filtro por usuário é liberado apenas para o
+      // próprio candidato ou para gestores. Sem isto, qualquer JWT válido lê as
+      // inscrições de qualquer CPF passando `?usuario=<id>`.
+      const isSelf =
+        Number.isFinite(idAlvo) && Number(user?.sub) === idAlvo;
+      if (!isGestor && !isSelf) {
+        throw new ForbiddenException(
+          'Acesso restrito ao próprio usuário ou a gestores (papel não autorizado)',
+        );
+      }
+      return this.candidaturasService.findByUsuario(idAlvo);
     }
     if (!isGestor) {
       throw new ForbiddenException(

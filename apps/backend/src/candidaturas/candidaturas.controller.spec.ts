@@ -31,13 +31,42 @@ describe('CandidaturasController', () => {
     controller = module.get(CandidaturasController);
   });
 
-  it('lists by usuario query (candidate JWT)', async () => {
+  it('lists by usuario query when it is the candidate own id', async () => {
     service.findByUsuario.mockResolvedValue([]);
     await controller.findAll(
-      { user: { sub: 1, role: 'candidato' } } as never,
+      { user: { sub: 3, role: 'candidato' } } as never,
       '3',
     );
     expect(service.findByUsuario).toHaveBeenCalledWith(3);
+  });
+
+  it('forbids ?usuario= pointing at another candidate (IDOR guard)', async () => {
+    await expect(
+      controller.findAll(
+        { user: { sub: 1, role: 'candidato' } } as never,
+        '3',
+      ),
+    ).rejects.toThrow('Acesso restrito ao próprio usuário');
+    expect(service.findByUsuario).not.toHaveBeenCalled();
+  });
+
+  it('allows ?usuario= for any id when the caller is a gestor', async () => {
+    service.findByUsuario.mockResolvedValue([]);
+    await controller.findAll(
+      { user: { sub: 2, role: 'gestor' } } as never,
+      '3',
+    );
+    expect(service.findByUsuario).toHaveBeenCalledWith(3);
+  });
+
+  it('forbids a non-numeric ?usuario= for candidates', async () => {
+    await expect(
+      controller.findAll(
+        { user: { sub: 1, role: 'candidato' } } as never,
+        'abc',
+      ),
+    ).rejects.toThrow('Acesso restrito ao próprio usuário');
+    expect(service.findByUsuario).not.toHaveBeenCalled();
   });
 
   it('forbids unfiltered list for candidate JWT', async () => {
