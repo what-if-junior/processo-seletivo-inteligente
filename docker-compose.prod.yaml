@@ -13,9 +13,19 @@
 services:
   backend:
     build: !reset null
+    image: ghcr.io/what-if-junior/processo-seletivo-inteligente-backend:latest
+    restart: unless-stopped
 
   admin-web:
     build: !reset null
+    image: ghcr.io/what-if-junior/processo-seletivo-inteligente-admin-web:latest
+    restart: unless-stopped
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=384"
 
   candidate-app:
     build: !reset null
+    image: ghcr.io/what-if-junior/processo-seletivo-inteligente-candidate-app:latest
+    restart: unless-stopped
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=384"
